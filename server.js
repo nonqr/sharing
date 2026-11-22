@@ -1,0 +1,231 @@
+import http from "node:http";
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  blank,
+  demoData,
+  person,
+  uid,
+  present,
+  change,
+} from "./public/model.js";
+import { telegramUser } from "./auth.js";
+import { startBot } from "./bot.js";
+const root = path.dirname(fileURLToPath(import.meta.url)),
+  web = path.join(root, "public");
+const token = process.env.BOT_TOKEN,
+  production = Boolean(token);
+if (production && !/^https:\/\//.test(process.env.APP_URL || ""))
+  throw Error("Задайте HTTPS-адрес APP_URL");
+if (!production && process.env.NODE_ENV === "production")
+  throw Error("Требуется BOT_TOKEN");
+const host = process.env.HOST || "127.0.0.1";
+if (!production && !["127.0.0.1", "::1", "localhost"].includes(host))
+  throw Error("Демо доступно на loopback");
+const dir = path.resolve(
+  root,
+  process.env.DATA_DIR || "data/" + (production ? "live" : "demo"),
+);
+mkdirSync(dir, { recursive: true });
+const db = new DatabaseSync(
+  path.join(dir, (production ? "community" : "preview") + ".sqlite"),
+);
+db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=4000;
+CREATE TABLE IF NOT EXISTS community(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, owner TEXT NOT NULL, content BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS operations(actor TEXT, id TEXT, result TEXT, PRIMARY KEY(actor,id));
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);`);
+if (!db.prepare("SELECT id FROM community LIMIT 1").get())
+  db.prepare("INSERT INTO community VALUES(1,?)").run(
+    JSON.stringify(production ? blank() : demoData()),
+  );
+const read = () =>
+  JSON.parse(db.prepare("SELECT body FROM community WHERE id=1").get().body);
+function mutate(fn) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const s = read(),
+      v = fn(s);
+    db.prepare("UPDATE community SET body=? WHERE id=1").run(JSON.stringify(s));
+    db.exec("COMMIT");
+    return v;
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+}
+function fail(status, msg) {
+  throw Object.assign(Error(msg), { status });
+}
+async function body(req, limit) {
+  const chunks = [];
+  let len = 0;
+  for await (const chunk of req) {
+    len += chunk.length;
+    if (len > limit) fail(413, "Слишком большой файл");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+const hash = (s) => createHash("sha256").update(s).digest("hex");
+const types = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".webp": "image/webp",
+};
+const limitMap = new Map();
+function throttle(key, limit) {
+  const now = Date.now(),
+    v = limitMap.get(key) || { n: 0, end: 0 };
+  if (v.end <= now) {
+    v.n = 0;
+    v.end = now + 60000;
+  }
+  v.n++;
+  limitMap.set(key, v);
+  if (v.n > limit) fail(429, "Слишком много действий. Подождите минуту");
+}
+setInterval(() => {
+  for (const [k, v] of limitMap) if (v.end <= Date.now()) limitMap.delete(k);
+  db.prepare("DELETE FROM sessions WHERE expires<?").run(Date.now());
+}, 60000).unref();
+const server = http.createServer(async (req, res) => {
+  const json = (v, status = 200) => {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(v));
+  };
+  try {
+    const url = new URL(req.url, "http://localhost"),
+      route = decodeURIComponent(url.pathname),
+      method = req.method;
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "same-origin");
+    if (method === "POST" && req.headers.origin) {
+      const allowed = production
+        ? new URL(process.env.APP_URL).origin
+        : "http://" + req.headers.host;
+      if (req.headers.origin !== allowed)
+        fail(403, "Недопустимый источник запроса");
+    }
+    if (route === "/api/login" && method === "POST") {
+      throttle(req.socket.remoteAddress + ":login", 100);
+      const payload = JSON.parse((await body(req, 20000)).toString() || "{}");
+      const t = production ? telegramUser(payload.initData, token) : null;
+      const key = randomBytes(32).toString("hex");
+      const me = mutate((s) => {
+        let u = t
+          ? s.users.find((v) => v.telegram === t.id)
+          : s.users.find((v) => v.id === payload.demoId && !v.telegram);
+        if (!u) {
+          u = person(
+            t ? String(t.first_name || "Сосед").slice(0, 48) : "Сосед",
+          );
+          if (t) u.telegram = t.id;
+          s.users.push(u);
+        }
+        db.prepare("INSERT INTO sessions VALUES(?,?,?)").run(
+          hash(key),
+          u.id,
+          Date.now() + 7 * 86400000,
+        );
+        return u.id;
+      });
+      return json({ token: key, me, demo: !production });
+    }
+    if (route.startsWith("/api/")) {
+      const key = (req.headers.authorization || "").replace(/^Bearer /, "");
+      const id = db
+        .prepare("SELECT user FROM sessions WHERE hash=? AND expires>?")
+        .get(hash(key), Date.now())?.user;
+      if (!id) fail(401, "Откройте приложение заново");
+      if (route === "/api/state" && method === "GET")
+        return json(present(read(), id));
+      if (method !== "POST") fail(405, "Метод недоступен");
+      throttle(id + ":write", 90);
+      if (route === "/api/photo") {
+        const bytes = await body(req, 800000);
+        if (bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255)
+          fail(400, "Ожидается изображение JPEG");
+        const image = uid();
+        db.prepare("INSERT INTO media VALUES(?,?,?)").run(image, id, bytes);
+        return json({ url: "/media/" + image });
+      }
+      if (route === "/api/action") {
+        const b = JSON.parse((await body(req, 24000)).toString());
+        if (!/^[a-f0-9-]{36}$/.test(b.operation || ""))
+          fail(400, "Нет идентификатора операции");
+        const value = mutate((s) => {
+          const saved = db
+            .prepare("SELECT result FROM operations WHERE actor=? AND id=?")
+            .get(id, b.operation);
+          if (saved) return JSON.parse(saved.result);
+          const result =
+            change(s, id, b.action, b.data, {
+              photoAllowed: (v) =>
+                typeof v === "string" &&
+                v.startsWith("/media/") &&
+                !!db
+                  .prepare("SELECT id FROM media WHERE id=? AND owner=?")
+                  .get(v.slice(7), id),
+            }) ?? null;
+          db.prepare("INSERT INTO operations VALUES(?,?,?)").run(
+            id,
+            b.operation,
+            JSON.stringify(result),
+          );
+          return result;
+        });
+        return json({ value, state: present(read(), id) });
+      }
+      fail(404, "Не найдено");
+    }
+    if (method !== "GET" && method !== "HEAD") fail(405, "Метод недоступен");
+    if (route.startsWith("/media/")) {
+      const row = db
+        .prepare("SELECT content FROM media WHERE id=?")
+        .get(route.slice(7));
+      if (!row) fail(404, "Нет фотографии");
+      res.writeHead(200, {
+        "Content-Type": "image/jpeg",
+        "Cache-Control": "private, max-age=86400",
+      });
+      return res.end(Buffer.from(row.content));
+    }
+    const file = path.resolve(
+      web,
+      "." + (route === "/" ? "/index.html" : route),
+    );
+    if (!file.startsWith(web + path.sep) || !types[path.extname(file)])
+      fail(404, "Не найдено");
+    let content;
+    try {
+      content = readFileSync(file);
+    } catch {
+      fail(404, "Не найдено");
+    }
+    res.writeHead(200, { "Content-Type": types[path.extname(file)] });
+    res.end(method === "HEAD" ? undefined : content);
+  } catch (e) {
+    json({ error: e.message }, e.status || 400);
+  }
+});
+server.listen(Number(process.env.PORT || 4173), host, () =>
+  console.log(
+    "Керчь.Шеринг: http://" +
+      host +
+      ":" +
+      server.address().port +
+      " • " +
+      (production ? "Telegram" : "локальная демонстрация"),
+  ),
+);
+if (production) startBot({ token, url: process.env.APP_URL, db, read, mutate });

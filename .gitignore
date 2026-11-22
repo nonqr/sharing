@@ -1,0 +1,8 @@
+data/
+.env
+.env.*
+!.env.example
+dist/
+outputs/
+node_modules/
+
