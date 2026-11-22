@@ -39,7 +39,6 @@ export function person(name) {
     name,
     building: null,
     floor: null,
-    tools: [],
     favorites: [],
     badges: [],
   };
@@ -216,21 +215,23 @@ function notice(s, to, text, buttons) {
   s.queue.push({ id: uid(), to, text, buttons, next: 0, tries: 0 });
 }
 export function present(s, id) {
+  const viewer = s.users.find((u) => u.id === id);
   return {
     me: id,
-    users: s.users.map(({ id, name, building, floor, tools, badges }) => ({
+    tutorialPending: viewer.tutorialPending === true,
+    users: s.users.map(({ id, name, building, floor, avatar, badges }) => ({
       id,
       name,
       building,
       floor,
-      tools,
+      avatar: avatar ?? null,
       badges,
       ...stats(s, id),
     })),
     posts: s.posts,
     chats: s.chats.filter((c) => [c.owner, c.guest].includes(id)),
     reviews: s.reviews,
-    favorites: s.users.find((u) => u.id === id).favorites,
+    favorites: viewer.favorites,
   };
 }
 export function change(s, id, action, b, options = {}) {
@@ -244,16 +245,13 @@ export function change(s, id, action, b, options = {}) {
         b.floor <= 99,
       "Укажите корпус и этаж",
     );
+    const firstRegistration = !me.building;
     Object.assign(me, {
       name: str(b.name, 48),
       building: b.building,
       floor: b.floor,
-      tools: str(b.tools || "", 500, false)
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean)
-        .slice(0, 20),
     });
+    if (firstRegistration) me.tutorialPending = true;
     return;
   }
   const p = s.posts.find((p) => p.id === b.post);
@@ -265,6 +263,10 @@ export function change(s, id, action, b, options = {}) {
     return;
   }
   valid(me.building, "Сначала укажите корпус и этаж");
+  if (action === "finish-tutorial") {
+    me.tutorialPending = false;
+    return;
+  }
   if (action === "post") {
     valid(
       categories.includes(b.category) && ["item", "request"].includes(b.kind),

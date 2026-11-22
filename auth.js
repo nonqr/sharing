@@ -1,4 +1,13 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+export function telegramAvatar(photo) {
+  if (typeof photo !== "string" || photo.length > 2048) return null;
+  if (!URL.canParse(photo)) return null;
+  const url = new URL(photo);
+  return url.protocol === "https:" && !url.username && !url.password
+    ? url.href
+    : null;
+}
+
 export function telegramUser(init, token, now = Date.now()) {
   const p = new URLSearchParams(init),
     hash = p.get("hash");

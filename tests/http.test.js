@@ -17,6 +17,7 @@ test(
       env: {
         ...process.env,
         BOT_TOKEN: "",
+        APP_URL: "https://nonqrt.alwaysdata.net/kerch/",
         NODE_ENV: "test",
         HOST: "127.0.0.1",
         PORT: "0",
@@ -39,7 +40,7 @@ test(
       child.once("exit", (c) => reject(Error("Сервер завершился: " + c)));
     });
     async function api(route, payload, token) {
-      const r = await fetch(origin + "/api/" + route, {
+      const r = await fetch(origin + "/kerch/api/" + route, {
         method: payload === undefined ? "GET" : "POST",
         headers: {
           "Content-Type": "application/json",
@@ -49,6 +50,12 @@ test(
       });
       return [r.status, await r.json()];
     }
+    const redirect = await fetch(origin + "/kerch", { redirect: "manual" });
+    assert.equal(redirect.status, 308);
+    assert.equal(redirect.headers.get("location"), "/kerch/");
+    const main = await fetch(origin + "/kerch/");
+    assert.equal(main.status, 200);
+    assert.match(await main.text(), /src="\.\/app\.js"/);
     const alice = (await api("login", {}))[1],
       bob = (await api("login", {}))[1];
     async function action(who, action, data, operation = crypto.randomUUID()) {
