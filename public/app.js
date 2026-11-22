@@ -43,6 +43,21 @@ const esc = (v) =>
   );
 const u = (id) => S.users.find((x) => x.id === id);
 const me = () => u(S.me);
+function avatar(person, large = false) {
+  return (
+    '<span class="avatar' +
+    (large ? " large" : "") +
+    '" aria-hidden="true"><span>' +
+    esc(Array.from(person.name)[0]) +
+    "</span>" +
+    (person.avatar
+      ? '<img src="' +
+        esc(person.avatar) +
+        '" alt="" referrerpolicy="no-referrer">'
+      : "") +
+    "</span>"
+  );
+}
 const post = (id) => S.posts.find((x) => x.id === id);
 const chat = (id) => S.chats.find((x) => x.id === id);
 const money = (n) => Number(n).toLocaleString("ru-RU") + " ₽";
@@ -119,7 +134,7 @@ function nav(k) {
   );
 }
 function brand() {
-  return '<a class="brand" href="#catalog"><img src="/images/logo.svg" alt=""><span>Керчь<span class="brand-dot">.</span>Шеринг</span></a>';
+  return '<a class="brand" href="#catalog"><img src="./images/logo.svg" alt=""><span>Керчь<span class="brand-dot">.</span>Шеринг</span></a>';
 }
 function render() {
   const showGeo = ["catalog", "board", "favorites"].includes(page);
@@ -164,7 +179,7 @@ function render() {
   const target = document.querySelector("#maincontent");
   if (page === "catalog")
     target.innerHTML =
-      '<section class="hero"><div class="hero-text"><div class="hero-kicker"><span></span> Студенческий шеринг</div><h1>Вещи по соседству<span>.</span></h1><p>Бери в аренду, меняйся и делись вещами<br class="desktop-break"> с соседями по общежитию.</p></div><img src="/images/campus.svg" alt="Иллюстрация второго и третьего корпусов"></section>' +
+      '<section class="hero"><div class="hero-text"><div class="hero-kicker"><span></span> Студенческий шеринг</div><h1>Вещи по соседству<span>.</span></h1><p>Бери в аренду, меняйся и делись вещами<br class="desktop-break"> с соседями по общежитию.</p></div><img src="./images/campus.svg" alt="Иллюстрация второго и третьего корпусов"></section>' +
       catalogTools() +
       '<section id="feed"></section>';
   if (page === "favorites")
@@ -225,7 +240,7 @@ function productImage(p, index = 0) {
     ? '<img class="' +
         (src.startsWith("/images/") ? "cutout" : "upload") +
         '" src="' +
-        esc(src) +
+        esc(src.startsWith("/") ? "." + src : src) +
         '" alt="' +
         esc(p.title) +
         '" loading="lazy">'
@@ -398,20 +413,32 @@ function feed() {
               : "Создайте первый запрос в своём корпусе.",
         ));
 }
+const lockedDialog = () =>
+  dialogKey === "registration" || dialogKey === "tutorial";
 function modal(title, inner, key) {
   dialogKey = key;
+  dialog.dataset.screen = key;
   dialog.innerHTML =
-    '<div class="modal-head"><h2 id="modal-title">' +
+    '<div class="modal-head"><h2 id="modal-title" tabindex="-1"' +
+    (lockedDialog() ? " autofocus" : "") +
+    ">" +
     esc(title) +
-    '</h2><button data-do="close" class="iconbutton" aria-label="Закрыть">' +
-    icon("close") +
-    "</button></div>" +
+    "</h2>" +
+    (lockedDialog()
+      ? ""
+      : '<button data-do="close" class="iconbutton" aria-label="Закрыть">' +
+        icon("close") +
+        "</button>") +
+    "</div>" +
     inner +
     '<div id="form-error" role="alert"></div>';
   if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  if (key === "tutorial") document.querySelector("#modal-title").focus();
   syncBack();
 }
-function close() {
+function close(completed = false) {
+  if (lockedDialog() && !completed) return;
   dialog.close();
   dialogKey = "";
   afterProfile = null;
@@ -419,8 +446,13 @@ function close() {
 }
 function syncBack() {
   if (tg?.initData) {
-    if (dialog.open || page !== "catalog") tg.BackButton.show();
+    if (!lockedDialog() && (dialog.open || page !== "catalog"))
+      tg.BackButton.show();
     else tg.BackButton.hide();
+    if (tg.isVersionAtLeast("6.2")) {
+      if (dialogKey === "registration") tg.enableClosingConfirmation();
+      else tg.disableClosingConfirmation();
+    }
   }
 }
 function back() {
@@ -429,6 +461,7 @@ function back() {
 }
 tg?.BackButton?.onClick(back);
 function navigate(next) {
+  if (lockedDialog()) return;
   if (!pages[next]) next = "catalog";
   if (dialog.open) close();
   page = next;
@@ -479,9 +512,9 @@ function detail(id) {
         : "") +
       '<button class="owner" data-user="' +
       owner.id +
-      '"><span class="avatar">' +
-      esc(owner.name[0]) +
-      "</span><span><b>" +
+      '">' +
+      avatar(owner) +
+      "<span><b>" +
       esc(owner.name) +
       "</b><small>" +
       (owner.rating ? owner.rating.toFixed(1) + " ★" : "Пока нет оценок") +
@@ -509,9 +542,16 @@ function field(label, input) {
 function profileForm(next) {
   afterProfile = next;
   const m = me();
+  const registering = !m.building;
   modal(
-    m.building ? "Настройки профиля" : "Из какого ты корпуса?",
-    '<form id="profile-form">' +
+    registering ? "Добро пожаловать в Керчь.Шеринг" : "Настройки профиля",
+    (registering
+      ? '<div class="registration-layout"><div class="registration-illustration" aria-hidden="true"><img src="./images/campus.svg" alt=""></div>'
+      : "") +
+      '<form id="profile-form">' +
+      (registering
+        ? '<p class="registration-intro">Укажи корпус и этаж, чтобы соседи знали, где встретиться.</p>'
+        : "") +
       field(
         "Имя для соседей",
         '<input name="name" maxlength="48" required value="' +
@@ -539,14 +579,34 @@ function profileForm(next) {
           '">',
       ) +
       "</div>" +
-      field(
-        "Чем готов поделиться",
-        '<textarea name="tools" maxlength="500" placeholder="Весы, набор ниток, зарядка">' +
-          esc(m.tools.join(", ")) +
-          "</textarea>",
-      ) +
-      '<button class="primary wide">Сохранить</button></form>',
-    "onboard",
+      '<button type="submit" class="primary wide">' +
+      (registering ? "Продолжить" : "Сохранить") +
+      "</button></form>" +
+      (registering ? "</div>" : ""),
+    registering ? "registration" : "edit-profile",
+  );
+}
+function registrationGuide(step = 0) {
+  const last = step === 1;
+  modal(
+    last ? "Стол заказов" : "Каталог",
+    '<p class="guide-step">Шаг ' +
+      (step + 1) +
+      " из 2</p>" +
+      '<div class="guide-illustration ' +
+      (last ? "guide-board" : "") +
+      '">' +
+      icon(last ? "board" : "catalog", 44) +
+      '</div><p class="guide-copy">' +
+      (last
+        ? "Что-то нужно прямо сейчас или к определённому времени? Оставь запрос, например «Нужен фен до вечера», и соседи смогут откликнуться."
+        : "Здесь живут объявления соседей. Заглядывай, когда хочешь что-то купить, взять в аренду, обменять или получить даром. Свои вещи тоже можно разместить здесь.") +
+      '</p><div class="guide-actions"><button class="secondary" data-do="' +
+      (last ? 'guide-back">Назад' : 'guide-done">Пропустить') +
+      '</button><button class="primary" data-do="' +
+      (last ? 'guide-done">В каталог' : 'guide-next">Далее') +
+      "</button></div>",
+    "tutorial",
   );
 }
 function withProfile(fn) {
@@ -632,9 +692,9 @@ function profileContent(m, own) {
   const reviews = S.reviews.filter((r) => r.to === m.id),
     ownPosts = S.posts.filter((p) => p.owner === m.id);
   return (
-    '<div class="profile-top"><span class="avatar large">' +
-    esc(m.name[0]) +
-    "</span><div><h1>" +
+    '<div class="profile-top">' +
+    avatar(m, true) +
+    "<div><h1>" +
     esc(m.name) +
     '</h1><small class="metadata">' +
     (m.building
@@ -654,24 +714,25 @@ function profileContent(m, own) {
     m.karma +
     ' / 100</b></div><progress max="100" value="' +
     m.karma +
-    '"></progress><small>От 80 баллов владелец может предложить аренду без залога.</small></section><section class="sheet"><h3>Чем могу поделиться</h3>' +
-    (m.tools.length
-      ? m.tools.map((t) => '<span class="chip">' + esc(t) + "</span>").join("")
-      : "<p>Витрина пока пуста.</p>") +
-    '</section><section class="sheet"><h3>Достижения</h3>' +
+    '"></progress></section><section class="sheet"><h3>Достижения</h3>' +
     badgeNames
-      .map(
-        (b, i) =>
+      .map((b, i) => {
+        const earned = m.badges.includes(b);
+        return (
           '<div class="achievement ' +
-          (m.badges.includes(b) ? "earned" : "") +
+          (earned ? "earned" : "") +
+          '"><span class="achievement-icon" role="img" aria-label="' +
+          (earned ? "Получено" : "Ещё не получено") +
           '">' +
-          icon(m.badges.includes(b) ? "star" : "box", 18) +
+          icon(earned ? "check" : "close", 16) +
+          "</span>" +
           "<div><b>" +
           b +
           "</b><small>" +
           badgeRules[i] +
-          "</small></div></div>",
-      )
+          "</small></div></div>"
+        );
+      })
       .join("") +
     '</section><section class="sheet"><h3>Отзывы · ' +
     reviews.length +
@@ -931,6 +992,22 @@ document.addEventListener("click", (e) => {
     close();
     return;
   }
+  if (d.do === "guide-next" || d.do === "guide-back") {
+    registrationGuide(d.do === "guide-next" ? 1 : 0);
+    return;
+  }
+  if (d.do === "guide-done") {
+    guarded(async () => {
+      await commit("finish-tutorial", {});
+      const next = afterProfile;
+      close(true);
+      if (next) {
+        render();
+        next();
+      } else navigate("catalog");
+    });
+    return;
+  }
   if (d.do === "create") {
     withProfile(formPost);
     return;
@@ -996,6 +1073,7 @@ document.addEventListener("change", (e) => {
       S = await login(t.value);
       openChat = "";
       render();
+      showWelcome();
     });
 });
 document.addEventListener("submit", (e) => {
@@ -1013,11 +1091,14 @@ document.addEventListener("submit", (e) => {
           building: +b.building,
           floor: +b.floor,
         });
-        const next = afterProfile;
-        close();
+        if (S.tutorialPending) {
+          render();
+          registrationGuide();
+          return;
+        }
+        close(true);
         render();
         toast("Профиль сохранён");
-        if (next) setTimeout(next, 0);
       }
       if (f.id === "post-form") {
         const files = [...(f.elements.photos?.files || [])];
@@ -1065,8 +1146,20 @@ document.addEventListener("submit", (e) => {
     }
   });
 });
+document.addEventListener(
+  "error",
+  (e) => {
+    if (e.target.matches?.(".avatar img")) e.target.remove();
+  },
+  true,
+);
+dialog.addEventListener("cancel", (e) => {
+  if (lockedDialog()) e.preventDefault();
+});
 dialog.addEventListener("close", () => {
+  if (dialog.open) return;
   dialogKey = "";
+  afterProfile = null;
   syncBack();
 });
 dialog.addEventListener("click", (e) => {
@@ -1110,11 +1203,15 @@ async function refresh() {
     toast(e.message);
   }
 }
+function showWelcome() {
+  if (!me().building) profileForm();
+  else if (S.tutorialPending) registrationGuide();
+}
 try {
   S = await login();
   page = pages[location.hash.slice(1)] ? location.hash.slice(1) : "catalog";
   render();
-  if (!me().building && !demo) profileForm();
+  showWelcome();
   setInterval(refresh, 5000);
 } catch (e) {
   app.innerHTML =

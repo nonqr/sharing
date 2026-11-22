@@ -33,7 +33,7 @@ function local(fn) {
   });
 }
 async function request(route, body, raw = false) {
-  const res = await fetch("/api/" + route, {
+  const res = await fetch("./api/" + route, {
     method: body === undefined ? "GET" : "POST",
     headers: {
       ...(token ? { Authorization: "Bearer " + token } : {}),

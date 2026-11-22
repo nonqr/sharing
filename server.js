@@ -12,17 +12,28 @@ import {
   present,
   change,
 } from "./public/model.js";
-import { telegramUser } from "./auth.js";
+import { telegramAvatar, telegramUser } from "./auth.js";
 import { startBot } from "./bot.js";
 const root = path.dirname(fileURLToPath(import.meta.url)),
   web = path.join(root, "public");
 const token = process.env.BOT_TOKEN,
   production = Boolean(token);
-if (production && !/^https:\/\//.test(process.env.APP_URL || ""))
-  throw Error("Задайте HTTPS-адрес APP_URL");
+const appUrl = process.env.APP_URL ? new URL(process.env.APP_URL) : null;
+if (
+  (production && !appUrl) ||
+  (appUrl &&
+    (appUrl.protocol !== "https:" ||
+      appUrl.username ||
+      appUrl.password ||
+      appUrl.hash ||
+      appUrl.search))
+)
+  throw Error("Задайте HTTPS-адрес APP_URL без параметров запроса");
+const basePath = appUrl?.pathname.replace(/\/+$/, "") || "";
+if (appUrl) appUrl.pathname = basePath + "/";
 if (!production && process.env.NODE_ENV === "production")
   throw Error("Требуется BOT_TOKEN");
-const host = process.env.HOST || "127.0.0.1";
+const host = process.env.HOST || process.env.IP || "127.0.0.1";
 if (!production && !["127.0.0.1", "::1", "localhost"].includes(host))
   throw Error("Демо доступно на loopback");
 const dir = path.resolve(
@@ -105,14 +116,20 @@ const server = http.createServer(async (req, res) => {
   };
   try {
     const url = new URL(req.url, "http://localhost"),
-      route = decodeURIComponent(url.pathname),
       method = req.method;
+    const pathname = decodeURIComponent(url.pathname);
+    if (basePath && pathname === basePath && ["GET", "HEAD"].includes(method)) {
+      res.writeHead(308, { Location: basePath + "/" + url.search });
+      return res.end();
+    }
+    const route =
+      basePath && pathname.startsWith(basePath + "/")
+        ? pathname.slice(basePath.length)
+        : pathname;
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "same-origin");
     if (method === "POST" && req.headers.origin) {
-      const allowed = production
-        ? new URL(process.env.APP_URL).origin
-        : "http://" + req.headers.host;
+      const allowed = appUrl?.origin || "http://" + req.headers.host;
       if (req.headers.origin !== allowed)
         fail(403, "Недопустимый источник запроса");
     }
@@ -132,6 +149,7 @@ const server = http.createServer(async (req, res) => {
           if (t) u.telegram = t.id;
           s.users.push(u);
         }
+        if (t) u.avatar = telegramAvatar(t.photo_url);
         db.prepare("INSERT INTO sessions VALUES(?,?,?)").run(
           hash(key),
           u.id,
@@ -218,7 +236,7 @@ const server = http.createServer(async (req, res) => {
     json({ error: e.message }, e.status || 400);
   }
 });
-server.listen(Number(process.env.PORT || 4173), host, () =>
+server.listen(Number(process.env.PORT || 4173), host, () => {
   console.log(
     "Керчь.Шеринг: http://" +
       host +
@@ -226,6 +244,6 @@ server.listen(Number(process.env.PORT || 4173), host, () =>
       server.address().port +
       " • " +
       (production ? "Telegram" : "локальная демонстрация"),
-  ),
-);
-if (production) startBot({ token, url: process.env.APP_URL, db, read, mutate });
+  );
+  if (production) startBot({ token, url: appUrl.href, db, read, mutate });
+});

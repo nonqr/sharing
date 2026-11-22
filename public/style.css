@@ -766,6 +766,76 @@ body:has(dialog[open]) {
 .modal-head h2 {
   font-size: 1.55rem;
 }
+dialog[data-screen="registration"] {
+  width: min(760px, calc(100vw - 1.25rem));
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+}
+dialog[data-screen="registration"] .modal-head h2 {
+  font-size: clamp(1.75rem, 4vw, 2.65rem);
+}
+.registration-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: stretch;
+}
+.registration-illustration {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  min-height: 17rem;
+  border-radius: 14px;
+  background: #e4daf7;
+}
+.registration-illustration img {
+  width: 135%;
+  max-width: none;
+  margin-inline: -17.5%;
+}
+.registration-intro,
+.guide-copy {
+  line-height: 1.55;
+  color: var(--muted);
+}
+.guide-step {
+  margin-bottom: 0.75rem;
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+.guide-illustration {
+  display: grid;
+  place-items: center;
+  min-height: 7rem;
+  margin-bottom: 1.25rem;
+  border-radius: 12px;
+  color: #6a45a9;
+  background: #eee5fa;
+}
+.guide-board {
+  color: #426855;
+  background: #e3f1e7;
+}
+.guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+}
+@media (max-width: 600px) {
+  .registration-layout {
+    grid-template-columns: 1fr;
+    gap: 0.75rem;
+  }
+  .registration-illustration {
+    min-height: 6.5rem;
+    max-height: 8rem;
+  }
+  .registration-illustration img {
+    width: min(100%, 340px);
+    margin: 0;
+  }
+}
 .iconbutton {
   background: #f3f0f5;
   flex: none;
@@ -862,6 +932,9 @@ body:has(dialog[open]) {
   gap: 0.7rem;
 }
 .avatar {
+  position: relative;
+  flex: none;
+  overflow: hidden;
   width: 2.7rem;
   height: 2.7rem;
   border-radius: 50%;
@@ -870,6 +943,13 @@ body:has(dialog[open]) {
   background: #e4d8f5;
   color: #684493;
   font-weight: 720;
+}
+.avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 .avatar.large {
   width: 3.3rem;
@@ -912,6 +992,20 @@ body:has(dialog[open]) {
 }
 .achievement.earned {
   color: #7451a1;
+}
+.achievement-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  border-radius: 50%;
+  color: #925467;
+  background: #f6e9ed;
+}
+.achievement.earned .achievement-icon {
+  color: #377351;
+  background: #e0f1e6;
 }
 .achievement b {
   font-size: 0.9rem;

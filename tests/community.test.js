@@ -10,7 +10,7 @@ import {
   stats,
   badgeNames,
 } from "../public/model.js";
-import { telegramUser } from "../auth.js";
+import { telegramAvatar, telegramUser } from "../auth.js";
 function residents() {
   const s = blank();
   s.users = ["Аня", "Игорь", "Пётр"].map((name) => ({
@@ -139,7 +139,11 @@ test("Проверка подписи Telegram и срока действия", 
   const token = "test-only",
     now = Date.now(),
     ts = Math.floor(now / 1000),
-    user = JSON.stringify({ id: 42, first_name: "Тест" });
+    user = JSON.stringify({
+      id: 42,
+      first_name: "Тест",
+      photo_url: "https://t.me/i/userpic/test/avatar.svg",
+    });
   const p = new URLSearchParams({ auth_date: String(ts), user });
   const secret = createHmac("sha256", "WebAppData").update(token).digest();
   p.set(
@@ -148,8 +152,29 @@ test("Проверка подписи Telegram и срока действия", 
       .update("auth_date=" + ts + "\nuser=" + user)
       .digest("hex"),
   );
-  assert.equal(telegramUser(p.toString(), token, now).id, 42);
+  const signedUser = telegramUser(p.toString(), token, now);
+  assert.equal(signedUser.id, 42);
+  assert.equal(telegramAvatar(signedUser.photo_url), signedUser.photo_url);
+  assert.equal(telegramAvatar(undefined), null);
+  assert.equal(telegramAvatar("javascript:alert(1)"), null);
   assert.throws(() => telegramUser(p.toString(), token, now + 7200000));
   p.set("user", JSON.stringify({ id: 43 }));
   assert.throws(() => telegramUser(p.toString(), token, now));
+});
+test("Обучение показывается только после первой регистрации", () => {
+  const s = residents();
+  const registered = s.users[0];
+  const newcomer = person("Ирина");
+  s.users.push(newcomer);
+  const profile = { name: newcomer.name, building: 2, floor: 3 };
+  assert.equal(present(s, newcomer.id).tutorialPending, false);
+  assert.throws(() => change(s, newcomer.id, "finish-tutorial", {}));
+  change(s, newcomer.id, "profile", profile);
+  assert.equal(present(s, newcomer.id).tutorialPending, true);
+  assert.equal(present(s, registered.id).tutorialPending, false);
+  change(s, newcomer.id, "finish-tutorial", {});
+  change(s, newcomer.id, "profile", { ...profile, floor: 4 });
+  const result = present(s, newcomer.id);
+  assert.equal(result.tutorialPending, false);
+  assert.equal(result.users.find((u) => u.id === newcomer.id).floor, 4);
 });
