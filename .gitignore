@@ -1,0 +1,9 @@
+data/
+.env
+.env.*
+!.env.example
+dist/
+outputs/
+.sites-runtime/
+node_modules/
+
