@@ -617,26 +617,3 @@ export function change(s, id, action, b, options = {}) {
         notice(s, u.id, "Новое достижение — «" + badge + "»!");
       }
 }
-export function reminders(s, now = Date.now()) {
-  for (const c of s.chats)
-    if (
-      c.status === "active" &&
-      c.due &&
-      !c.reminded &&
-      c.due > now &&
-      c.due - now <= 3600000
-    ) {
-      c.reminded = true;
-      const title = s.posts.find((p) => p.id === c.post).title;
-      for (const to of [c.owner, c.guest])
-        notice(
-          s,
-          to,
-          "До возврата «" +
-            title +
-            "» осталось " +
-            Math.ceil((c.due - now) / 60000) +
-            " мин.",
-        ).chat = c.id;
-    }
-}

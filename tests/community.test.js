@@ -6,7 +6,6 @@ import {
   person,
   change,
   present,
-  reminders,
   stats,
   badgeNames,
   expirePublications,
@@ -34,7 +33,7 @@ const item = {
   price: 100,
   photos: [],
 };
-test("Аренда, защита чата, напоминания, двусторонний возврат и отзывы", () => {
+test("Аренда, защита чата, двусторонний возврат и отзывы", () => {
   const s = residents(),
     [owner, guest, extra] = s.users.map((u) => u.id);
   const post = change(s, owner, "post", item);
@@ -55,11 +54,7 @@ test("Аренда, защита чата, напоминания, двусто�
   change(s, owner, "start", { chat, due, waive: true });
   assert.equal(s.chats.find((c) => c.id === chat).deposit, 500);
   assert.throws(() => change(s, owner, "start", { chat: second, due }));
-  reminders(s, due - 3600001);
   assert.equal(s.queue.length, 2);
-  reminders(s, due - 3600000);
-  reminders(s, due - 1000);
-  assert.equal(s.queue.length, 4);
   change(s, guest, "confirm", { chat });
   change(s, guest, "confirm", { chat });
   assert.equal(s.posts[0].status, "busy");

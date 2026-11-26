@@ -83,7 +83,9 @@ const adminIds = new Set(
 const verification = verificationStore(db, { adminIds, fail, mutate });
 if (production)
   mutate((state) => {
-    state.queue = state.queue.filter((job) => !job.verificationTicket);
+    // Drop undelivered notifications from earlier versions before starting the bot.
+    const retiredNotice = /^(?:До возврата «.*» осталось \d+ мин\.|Объявление «.*» (?:одобрено и опубликовано в каталоге|отклонено модератором)\.)$/s;
+    state.queue = state.queue.filter((job) => !job.verificationTicket && !retiredNotice.test(job.text));
     moderatePublications(state, fail);
   });
 const supportName = (process.env.SUPPORT_TELEGRAM_USERNAME || "").trim();
