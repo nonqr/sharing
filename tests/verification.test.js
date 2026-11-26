@@ -222,6 +222,9 @@ test(
     const published = await action(applicant, "post", { ...listing, photos: [photoUrl] });
     assert.equal(published.status, 200);
     const post = published.result.value;
+    const duplicate = await action(applicant, "post", { ...listing, title: listing.title.toUpperCase() });
+    assert.equal(duplicate.status, 409);
+    assert.match(duplicate.result.error, /объявление с таким названием/);
     assert.equal(published.result.state.posts.find((entry) => entry.id === post).status, "pending-review");
     assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === post), false);
     assert.notEqual((await action(other, "chat", { post })).status, 200);
@@ -247,7 +250,7 @@ test(
     assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "approve" })).status, 200);
     assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "reject" })).status, 409);
     assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 200);
-    const rejected = (await action(applicant, "post", listing)).result.value;
+    const rejected = (await action(applicant, "post", { ...listing, title: "Другая вещь" })).result.value;
     assert.equal((await request("admin/catalog-review", admin, { id: rejected, decision: "reject" })).status, 200);
     assert.equal((await request("state", applicant)).result.posts.find((entry) => entry.id === rejected).status, "rejected-review");
     assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === rejected), false);
