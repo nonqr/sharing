@@ -1,4 +1,4 @@
-import { categories, formats, badgeNames, badgeRules, canCompleteRequest } from "./model.js";
+import { categories, formats, badgeNames, badgeRules, canCompleteRequest, checkPublicationAvailability } from "./model.js";
 import { icon } from "./icons.js";
 import { checkPublication } from "./moderation.js";
 import {
@@ -1581,13 +1581,14 @@ document.addEventListener("submit", (e) => {
         toast("Профиль сохранён");
       }
       if (f.id === "post-form") {
-        checkPublication({ ...b, kind: f.dataset.kind });
+        const draft = { ...b, kind: f.dataset.kind };
+        checkPublication(draft);
+        checkPublicationAvailability(S.posts, S.me, draft);
         const files = [...(f.elements.photos?.files || [])];
         if (files.length > 3)
           throw Error("Можно прикрепить до трёх фотографий");
         const id = await commit("post", {
-          ...b,
-          kind: f.dataset.kind,
+          ...draft,
           photos: await Promise.all(files.map(photo)),
           delivery: b.delivery === "on",
           temporary: b.temporary === "on",

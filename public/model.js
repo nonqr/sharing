@@ -222,6 +222,30 @@ function str(v, n, required = true) {
   );
   return v.trim();
 }
+const publicationLimits = { item: 5, request: 3 };
+const openPublicationStatuses = ["free", "busy", "pending-review", "expired"];
+
+function normalizedTitle(title) {
+  return title.normalize("NFKC").toLowerCase().replace(/\p{Cf}/gu, "").trim().replace(/\s+/gu, " ");
+}
+
+export function checkPublicationAvailability(posts, owner, { kind, title }) {
+  const openPosts = posts.filter((post) =>
+    post.owner === owner && post.kind === kind && !post.withdrawn &&
+    !post.moderatedAt && openPublicationStatuses.includes(post.status),
+  );
+  const key = normalizedTitle(title);
+  const request = kind === "request";
+  if (openPosts.some((post) => normalizedTitle(post.title) === key))
+    throw Object.assign(Error(request
+      ? "У вас уже есть запрос с таким названием."
+      : "У вас уже есть объявление с таким названием."), { status: 409 });
+  if (openPosts.length >= publicationLimits[kind])
+    throw Object.assign(Error(request
+      ? "У вас уже 3 запроса. Закройте один из них в «Моих публикациях»."
+      : "У вас уже 5 объявлений. Снимите одно из них в «Моих публикациях»."), { status: 409 });
+}
+
 function money(v, min = 0) {
   valid(
     Number.isSafeInteger(v) && v >= min && v < 10000000,
@@ -460,6 +484,7 @@ export function change(s, id, action, b, options = {}) {
       }
     }
     checkPublication(post);
+    checkPublicationAvailability(s.posts, id, post);
     if (!request && options.reviewCatalog) post.status = "pending-review";
     s.posts.unshift(post);
     return post.id;

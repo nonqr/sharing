@@ -11,7 +11,7 @@ import {
   expirePublications,
 } from "../public/model.js";
 import { telegramAvatar, telegramUser } from "../auth.js";
-import { moderatePublications } from "../admin.js";
+import { moderatePublications, reviewCatalogPost } from "../admin.js";
 function residents() {
   const s = blank();
   s.users = ["Аня", "Игорь", "Пётр"].map((name) => ({
@@ -96,8 +96,35 @@ test("Словарь проверяет текст публикации и за�
   assert.equal(s.posts.length, 0);
   for (const title of ["Педикюрный набор", "Две детали по 3 рубля", "Ремонт бляхи на ремне", "Тест на кокаинометрию", "Помощь с Bluetooth"]) {
     assert.ok(change(s, owner.id, "post", { ...item, title }));
-    assert.ok(change(s, owner.id, "post", { kind: "request", title }));
+    const request = change(s, owner.id, "post", { kind: "request", title });
+    change(s, owner.id, "close-request", { post: request });
   }
+});
+
+test("Дубли и лимиты проверяются отдельно для автора и вида публикации", () => {
+  const s = residents(), [owner, neighbor] = s.users.map((user) => user.id);
+  const first = change(s, owner, "post", { ...item, title: "Настольная лампа" }, { reviewCatalog: true });
+  assert.throws(() => change(s, owner, "post", { ...item, title: " НАСТОЛЬНАЯ\u00a0  ЛА\u200bМПА " }), {
+    status: 409,
+    message: /объявление с таким названием/,
+  });
+  assert.ok(change(s, neighbor, "post", { ...item, title: "Настольная лампа" }));
+  for (const title of ["Фен", "Утюг", "Стул", "Линейка"])
+    change(s, owner, "post", { ...item, title }, { reviewCatalog: true });
+  assert.throws(() => change(s, owner, "post", item), { status: 409, message: /5 объявлений/ });
+  reviewCatalogPost(s, first, false, assert.fail);
+  assert.ok(change(s, owner, "post", { ...item, title: "Настольная лампа" }));
+
+  const request = { kind: "request", title: "Настольная лампа" };
+  const expiring = change(s, owner, "post", request);
+  expirePublications(s, Date.now() + 86_400_001);
+  assert.equal(s.posts[0].status, "expired");
+  assert.throws(() => change(s, owner, "post", request), { status: 409, message: /запрос с таким названием/ });
+  change(s, owner, "post", { ...request, title: "Книга" });
+  change(s, owner, "post", { ...request, title: "Калькулятор" });
+  assert.throws(() => change(s, owner, "post", { ...request, title: "Ластик" }), { status: 409, message: /3 запроса/ });
+  change(s, owner, "close-request", { post: expiring });
+  assert.ok(change(s, owner, "post", request));
 });
 
 test("Старые нарушения скрываются, активная сделка остаётся доступна в чате", () => {
@@ -164,12 +191,13 @@ test("Пороговые достижения и освобождение от �
   const s = residents(),
     [owner, guest] = s.users.map((u) => u.id);
   function finish(type) {
-    const post = change(s, owner, "post", { ...item, type });
+    const post = change(s, owner, "post", { ...item, type, title: `Дрель ${s.posts.length + 1}` });
     const chat = change(s, guest, "chat", { post });
     change(s, owner, "start", { chat, due: Date.now() + 7200000, waive: true });
     change(s, owner, "confirm", { chat, clean: true });
     change(s, guest, "confirm", { chat });
     change(s, guest, "review", { chat, text: "Спасибо", stars: 5 });
+    if (type === "rent") change(s, owner, "withdraw-publication", { post });
   }
   for (let i = 0; i < 5; i++) finish("free");
   assert.ok(!s.users[0].badges.includes(badgeNames[0]));
@@ -256,8 +284,8 @@ test("Просроченные публикации скрываются, а о�
   const [owner, neighbor] = s.users.map((user) => user.id);
   const listing = change(s, owner, "post", item);
   const request = change(s, owner, "post", { ...item, kind: "request" });
-  const busy = change(s, owner, "post", item);
-  const discussed = change(s, owner, "post", item);
+  const busy = change(s, owner, "post", { ...item, title: "Занятая дрель" });
+  const discussed = change(s, owner, "post", { ...item, title: "Обсуждаемая дрель" });
   const chat = change(s, neighbor, "chat", { post: busy });
   change(s, owner, "start", { chat, due: Date.now() + 3600000 });
   const legacyChat = change(s, neighbor, "chat", { post: discussed });
