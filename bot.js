@@ -1,4 +1,4 @@
-import { change, reminders } from "./public/model.js";
+import { change, expirePublications, reminders } from "./public/model.js";
 export function startBot({ token, url, db, read, mutate }) {
   const call = async (method, body) => {
     const res = await fetch(
@@ -35,14 +35,37 @@ export function startBot({ token, url, db, read, mutate }) {
     if (!q) return;
     let text = "Сделка недоступна";
     try {
-      const [action, chat] = String(q.data || "").split(":");
-      if (!["done", "clean"].includes(action)) throw Error(text);
+      const [action, id] = String(q.data || "").split(":");
+      const publicationAction =
+        action === "pub-renew"
+          ? "renew-publication"
+          : action === "pub-withdraw"
+            ? "withdraw-publication"
+            : null;
+      if (!publicationAction && !["done", "clean"].includes(action))
+        throw Error(text);
       mutate((s) => {
         const me = s.users.find((p) => p.telegram === q.from.id);
         if (!me) throw Error(text);
-        change(s, me.id, "confirm", { chat, clean: action === "clean" });
+        if (publicationAction) {
+          if (!/^[a-f0-9-]{36}$/.test(id || ""))
+            throw Error("Публикация недоступна");
+          change(s, me.id, publicationAction, { ticket: id });
+        } else
+          change(s, me.id, "confirm", { chat: id, clean: action === "clean" });
       });
-      text = "Подтверждение принято";
+      text = publicationAction
+        ? action === "pub-renew"
+          ? "Публикация снова в ленте"
+          : "Публикация снята"
+        : "Подтверждение принято";
+      if (publicationAction && q.message?.chat.type === "private") {
+        void call("editMessageReplyMarkup", {
+          chat_id: q.message.chat.id,
+          message_id: q.message.message_id,
+          reply_markup: { inline_keyboard: [[open]] },
+        }).catch(() => {});
+      }
     } catch (e) {
       text = e.message.slice(0, 150);
     }
@@ -79,14 +102,60 @@ export function startBot({ token, url, db, read, mutate }) {
     if (sending) return;
     sending = true;
     try {
-      mutate(reminders);
+      mutate((state) => {
+        reminders(state);
+        expirePublications(state);
+      });
       for (const n of read()
         .queue.filter((n) => n.next <= Date.now())
         .slice(0, 25)) {
         const state = read(),
-          user = state.users.find((u) => u.id === n.to);
+          user = state.users.find((u) =>
+            n.telegram ? u.telegram === n.telegram : u.id === n.to,
+          );
+        const recipient = n.telegram || user?.telegram;
+        if (
+          !state.queue.some((job) => job.id === n.id) ||
+          !recipient ||
+          user?.blocked ||
+          (!n.catalogReview && user?.notificationsEnabled === false)
+        ) {
+          mutate((s) => {
+            s.queue = s.queue.filter((x) => x.id !== n.id);
+          });
+          continue;
+        }
         try {
           const buttons = [[open]];
+          if (n.publicationExpiry) {
+            const active = state.posts.some(
+              (p) =>
+                p.expiryTicket === n.publicationExpiry &&
+                p.status === "expired",
+            );
+            if (!active) {
+              mutate((s) => {
+                s.queue = s.queue.filter((x) => x.id !== n.id);
+              });
+              continue;
+            }
+            buttons.splice(
+              0,
+              1,
+              [
+                {
+                  text: "Еще актуально (продлить)",
+                  callback_data: "pub-renew:" + n.publicationExpiry,
+                },
+              ],
+              [
+                {
+                  text: "Снять с публикации",
+                  callback_data: "pub-withdraw:" + n.publicationExpiry,
+                },
+              ],
+            );
+          }
           if (n.buttons) {
             const c = state.chats.find((c) => c.id === n.chat);
             if (c?.status === "active") {
@@ -110,12 +179,11 @@ export function startBot({ token, url, db, read, mutate }) {
               ]);
             }
           }
-          if (user?.telegram)
-            await call("sendMessage", {
-              chat_id: user.telegram,
-              text: n.text,
-              reply_markup: { inline_keyboard: buttons },
-            });
+          await call("sendMessage", {
+            chat_id: recipient,
+            text: n.text,
+            reply_markup: { inline_keyboard: buttons },
+          });
           mutate((s) => {
             s.queue = s.queue.filter((x) => x.id !== n.id);
           });
@@ -139,11 +207,11 @@ export function startBot({ token, url, db, read, mutate }) {
     }
   }
   call("setChatMenuButton", {
-    menu_button: { type: "web_app", text: "Каталог", web_app: { url } },
+    menu_button: { type: "web_app", text: "Открыть", web_app: { url } },
   }).catch(() => console.error("Не удалось настроить кнопку меню бота"));
   void poll();
-  setInterval(
-    () => deliver().catch(() => console.error("Ошибка обработки уведомлений")),
-    15000,
-  );
+  const processQueue = () =>
+    deliver().catch(() => console.error("Ошибка обработки уведомлений"));
+  void processQueue();
+  setInterval(processQueue, 15000);
 }

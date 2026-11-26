@@ -9,12 +9,15 @@ import {
   reminders,
   stats,
   badgeNames,
+  expirePublications,
 } from "../public/model.js";
 import { telegramAvatar, telegramUser } from "../auth.js";
+import { moderatePublications } from "../admin.js";
 function residents() {
   const s = blank();
   s.users = ["Аня", "Игорь", "Пётр"].map((name) => ({
     ...person(name),
+    verified: true,
     building: 2,
     floor: 3,
   }));
@@ -35,6 +38,9 @@ test("Аренда, защита чата, напоминания, двусто�
   const s = residents(),
     [owner, guest, extra] = s.users.map((u) => u.id);
   const post = change(s, owner, "post", item);
+  assert.equal(s.posts[0].category, "Инструменты");
+  s.posts[0].category = "Инструменты и мелкий ремонт";
+  assert.equal(present(s, guest).posts[0].category, "Инструменты");
   const chat = change(s, guest, "chat", { post }),
     second = change(s, extra, "chat", { post });
   assert.equal(chat, change(s, guest, "chat", { post }));
@@ -68,6 +74,69 @@ test("Аренда, защита чата, напоминания, двусто�
   assert.throws(() =>
     change(s, guest, "review", { chat, stars: 1, text: "Ещё раз" }),
   );
+});
+
+test("Словарь проверяет текст публикации и запроса по границам слов", () => {
+  const s = residents(), [owner] = s.users;
+  assert.throws(() => change(s, owner.id, "post", {
+    kind: "request", title: "Нужен коКаин.",
+  }), { status: 422 });
+  assert.throws(() => change(s, owner.id, "post", {
+    ...item, description: "Есть мефе\u200Bдрон",
+  }), { status: 422 });
+  assert.throws(() => change(s, owner.id, "post", {
+    ...item, type: "swap", exchange: "На гашиш",
+  }), { status: 422 });
+  for (const title of ["педик юрист", "бля", "блядь", "Б.Л.Я.Д.Ь", "пeдик", "б л я"]) {
+    assert.throws(() => change(s, owner.id, "post", { kind: "request", title }), { status: 422 });
+  }
+  assert.equal(s.posts.length, 0);
+  for (const title of ["Педикюрный набор", "Две детали по 3 рубля", "Ремонт бляхи на ремне", "Тест на кокаинометрию"]) {
+    assert.ok(change(s, owner.id, "post", { ...item, title }));
+  }
+});
+
+test("Старые нарушения скрываются, активная сделка остаётся доступна в чате", () => {
+  const s = residents(), [owner, helper, visitor] = s.users.map((u) => u.id);
+  const id = change(s, owner, "post", { kind: "request", title: "Проверка старой записи" });
+  const chat = change(s, helper, "chat", { post: id });
+  change(s, owner, "start", { chat });
+  s.posts[0].title = "блядь";
+  moderatePublications(s, assert.fail);
+  assert.equal(present(s, visitor).posts.length, 0);
+  assert.equal(present(s, helper).posts[0].hidden, true);
+  change(s, owner, "confirm", { chat });
+  change(s, helper, "confirm", { chat });
+  assert.equal(s.chats[0].status, "closed");
+});
+
+test("Помощь по истёкшему запросу подтверждают из одного чата, автор может закрыть запрос без сделки", () => {
+  const s = residents(), [owner, helper, other] = s.users.map((u) => u.id);
+  const request = { kind: "request", title: "Помогите перенести стол" };
+  const post = change(s, owner, "post", request);
+  const chat = change(s, helper, "chat", { post });
+  const rival = change(s, other, "chat", { post });
+  expirePublications(s, Date.now() + 86_400_001);
+  assert.equal(s.posts[0].status, "expired");
+  assert.throws(() => change(s, helper, "close-request", { post }));
+  change(s, helper, "confirm", { chat });
+  assert.equal(s.posts[0].status, "busy");
+  assert.equal(s.posts[0].expiryTicket, undefined);
+  assert.equal(s.queue.some((job) => job.publicationExpiry), false);
+  assert.deepEqual(s.chats.find((c) => c.id === chat).confirmed, [helper]);
+  assert.throws(() => change(s, other, "confirm", { chat: rival }));
+  assert.throws(() => change(s, owner, "close-request", { post }));
+  change(s, owner, "confirm", { chat });
+  assert.equal(s.posts[0].status, "closed");
+  assert.equal(s.posts[0].fulfilled, true);
+  assert.equal(stats(s, owner).count, 1);
+
+  const second = change(s, owner, "post", request);
+  const unusedChat = change(s, helper, "chat", { post: second });
+  change(s, owner, "close-request", { post: second });
+  assert.equal(s.posts[0].fulfilled, true);
+  assert.throws(() => change(s, helper, "confirm", { chat: unusedChat }));
+  assert.equal(stats(s, owner).count, 1);
 });
 test("Помощь по запросу и постоянный обмен закрывают публикацию", () => {
   const s = residents(),
@@ -177,4 +246,129 @@ test("Обучение показывается только после перв
   const result = present(s, newcomer.id);
   assert.equal(result.tutorialPending, false);
   assert.equal(result.users.find((u) => u.id === newcomer.id).floor, 4);
+});
+test("Просроченные публикации скрываются, а ответить на уведомление может только автор", () => {
+  const s = residents();
+  const [owner, neighbor] = s.users.map((user) => user.id);
+  const listing = change(s, owner, "post", item);
+  const request = change(s, owner, "post", { ...item, kind: "request" });
+  const busy = change(s, owner, "post", item);
+  const discussed = change(s, owner, "post", item);
+  const chat = change(s, neighbor, "chat", { post: busy });
+  change(s, owner, "start", { chat, due: Date.now() + 3600000 });
+  const legacyChat = change(s, neighbor, "chat", { post: discussed });
+  const now = Date.now();
+  const day = 86_400_000;
+  const byId = (id) => s.posts.find((post) => post.id === id);
+  byId(listing).created = now - 14 * day + 1;
+  byId(request).created = now - day;
+  byId(busy).created = now - 20 * day;
+  byId(discussed).created = now - 20 * day;
+  delete byId(discussed).activityAt;
+  s.chats
+    .find((c) => c.id === legacyChat)
+    .messages.push({ from: neighbor, text: "Актуально?", at: now - day });
+  expirePublications(s, now);
+  assert.equal(byId(request).status, "expired");
+  assert.equal(byId(listing).status, "free");
+  expirePublications(s, now + 1);
+  expirePublications(s, now + 2);
+  assert.equal(byId(listing).status, "expired");
+  assert.equal(byId(busy).status, "busy");
+  assert.equal(byId(discussed).status, "free");
+  assert.equal(s.queue.filter((job) => job.publicationExpiry).length, 2);
+  assert.throws(() => change(s, neighbor, "chat", { post: listing }));
+  const ticket = byId(listing).expiryTicket;
+  assert.throws(() => change(s, neighbor, "renew-publication", { ticket }));
+  change(s, owner, "renew-publication", { ticket });
+  assert.equal(byId(listing).status, "free");
+  assert.ok(!s.queue.some((job) => job.publicationExpiry === ticket));
+  assert.throws(() => change(s, owner, "withdraw-publication", { ticket }));
+  expirePublications(s, byId(listing).activityAt + 14 * day);
+  assert.notEqual(byId(listing).expiryTicket, ticket);
+  assert.throws(() => change(s, owner, "renew-publication", { ticket }));
+  change(s, owner, "withdraw-publication", { post: listing });
+  assert.equal(byId(listing).status, "closed");
+  assert.equal(
+    present(s, neighbor).posts.find((post) => post.id === request).expiryTicket,
+    undefined,
+  );
+});
+test("Быстрый запрос и досрочное снятие не отменяют активную сделку", () => {
+  const s = residents();
+  const [owner, neighbor] = s.users.map((user) => user.id);
+  const request = change(s, owner, "post", {
+    kind: "request",
+    title: "Нужен фен",
+  });
+  assert.equal(s.posts[0].description, "");
+  assert.equal(s.posts[0].price, 0);
+  const paid = { kind: "request", title: "Нужен кабель", price: 150 };
+  const paidId = change(s, owner, "post", paid);
+  assert.equal(
+    present(s, neighbor).posts.find((p) => p.id === paidId).price,
+    150,
+  );
+  assert.throws(() => change(s, owner, "post", { ...paid, price: -10 }));
+  assert.throws(() =>
+    change(s, neighbor, "withdraw-publication", { post: request }),
+  );
+  change(s, owner, "withdraw-publication", { post: request });
+  assert.equal(s.posts.find((p) => p.id === request).status, "closed");
+  assert.throws(() => change(s, neighbor, "chat", { post: request }));
+  const rental = change(s, owner, "post", item);
+  const chat = change(s, neighbor, "chat", { post: rental });
+  change(s, owner, "start", { chat, due: Date.now() + 3600_000 });
+  change(s, owner, "withdraw-publication", { post: rental });
+  assert.equal(s.posts[0].status, "busy");
+  assert.equal(s.posts[0].withdrawn, true);
+  assert.equal(s.chats[0].status, "active");
+  change(s, owner, "confirm", { chat });
+  change(s, neighbor, "confirm", { chat });
+  assert.equal(s.posts[0].status, "closed");
+  assert.equal(s.chats[0].status, "closed");
+});
+test("Уведомления включены по умолчанию и переключаются только для себя", () => {
+  const s = residents();
+  const [owner, neighbor] = s.users;
+  owner.telegram = 123;
+  s.queue = [
+    { to: owner.id },
+    { telegram: owner.telegram },
+    { to: neighbor.id },
+  ];
+  assert.equal(present(s, owner.id).notificationsEnabled, true);
+  change(s, owner.id, "notifications", { enabled: false });
+  assert.equal(present(s, owner.id).notificationsEnabled, false);
+  assert.equal(present(s, neighbor.id).notificationsEnabled, true);
+  assert.deepEqual(s.queue, [{ to: neighbor.id }]);
+  change(s, owner.id, "notifications", { enabled: true });
+  assert.equal(present(s, owner.id).notificationsEnabled, true);
+});
+test("Удаление чата очищает только историю текущего участника", () => {
+  const s = residents();
+  const [owner, neighbor, thirdParty] = s.users.map((user) => user.id);
+  const post = change(s, owner, "post", item);
+  const chat = change(s, neighbor, "chat", { post });
+  change(s, owner, "message", { chat, text: "Старое сообщение" });
+  assert.throws(() => change(s, thirdParty, "delete-chat", { chat }));
+  change(s, neighbor, "delete-chat", { chat });
+  assert.equal(present(s, neighbor).chats.length, 0);
+  assert.equal(present(s, owner).chats[0].messages.length, 1);
+  assert.throws(() =>
+    change(s, neighbor, "message", { chat, text: "Скрытый чат" }),
+  );
+  change(s, owner, "message", { chat, text: "Новое сообщение" });
+  const visible = present(s, neighbor).chats[0];
+  assert.deepEqual(
+    visible.messages.map((message) => message.text),
+    ["Новое сообщение"],
+  );
+  assert.equal(visible.views, undefined);
+  change(s, neighbor, "delete-chat", { chat });
+  assert.equal(change(s, neighbor, "chat", { post }), chat);
+  assert.equal(present(s, neighbor).chats[0].messages.length, 0);
+  change(s, owner, "start", { chat, due: Date.now() + 3600_000 });
+  assert.throws(() => change(s, neighbor, "delete-chat", { chat }));
+  assert.equal(present(s, neighbor).chats[0].status, "active");
 });

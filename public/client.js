@@ -32,8 +32,8 @@ function local(fn) {
     tx.onerror = () => reject(tx.error);
   });
 }
-async function request(route, body, raw = false) {
-  const res = await fetch("./api/" + route, {
+function apiFetch(route, body, raw = false) {
+  return fetch("./api/" + route, {
     method: body === undefined ? "GET" : "POST",
     headers: {
       ...(token ? { Authorization: "Bearer " + token } : {}),
@@ -41,10 +41,21 @@ async function request(route, body, raw = false) {
         ? { "Content-Type": raw ? "image/jpeg" : "application/json" }
         : {}),
     },
+    cache: "no-store",
     body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
   });
-  const v = await res.json();
-  if (!res.ok) throw Error(v.error || "Не удалось сохранить изменения");
+}
+async function request(route, body, raw = false) {
+  const res = await apiFetch(route, body, raw);
+  const v = await res.json().catch(() => null);
+  if (!res.ok || v === null) {
+    throw Object.assign(
+      Error(v?.error || "Сервер временно недоступен. Попробуйте ещё раз."),
+      {
+        status: res.status,
+      },
+    );
+  }
   return v;
 }
 export async function login(as) {
@@ -57,8 +68,12 @@ export async function login(as) {
       const user = s.users.find(
         (u) => u.id === (as || sessionStorage.getItem("kerch-demo-person")),
       );
-      if (user) return user.id;
+      if (user) {
+        user.verified = true;
+        return user.id;
+      }
       const u = person("Сосед");
+      u.verified = true;
       s.users.push(u);
       return u.id;
     });
@@ -106,7 +121,7 @@ export async function act(action, data) {
     return request("action", payload);
   }
 }
-export async function photo(file) {
+async function preparePhoto(file, maxEdge, encode) {
   if (file.size > 16 * 1024 * 1024)
     throw Error("Выберите фотографию меньше 16 МБ");
   const objectURL = URL.createObjectURL(file),
@@ -114,7 +129,10 @@ export async function photo(file) {
   im.src = objectURL;
   try {
     await im.decode();
-    const k = Math.min(1, 1000 / Math.max(im.naturalWidth, im.naturalHeight)),
+    const k = Math.min(
+        1,
+        maxEdge / Math.max(im.naturalWidth, im.naturalHeight),
+      ),
       c = document.createElement("canvas");
     c.width = Math.max(1, Math.round(k * im.width));
     c.height = Math.max(1, Math.round(k * im.height));
@@ -122,11 +140,77 @@ export async function photo(file) {
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, c.width, c.height);
     ctx.drawImage(im, 0, 0, c.width, c.height);
-    const data = c.toDataURL("image/jpeg", 0.78);
-    if (standalonePreview) return data;
-    const blob = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.78));
-    return (await request("photo", blob, true)).url;
+    return await encode(c);
   } finally {
     URL.revokeObjectURL(objectURL);
   }
+}
+export function photo(file) {
+  return preparePhoto(file, 1000, async (canvas) => {
+    if (standalonePreview) return canvas.toDataURL("image/jpeg", 0.78);
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.78),
+    );
+    return (await request("photo", blob, true)).url;
+  });
+}
+export async function submitVerification(firstName, lastName, room, file) {
+  let photo;
+  try {
+    photo = await preparePhoto(file, 1600, (canvas) => {
+      for (const quality of [0.82, 0.7, 0.58]) {
+        const encoded = canvas.toDataURL("image/jpeg", quality).split(",")[1];
+        if (encoded && encoded.length <= 560_000) return encoded;
+      }
+      const smaller = document.createElement("canvas");
+      smaller.width = Math.max(1, Math.round(canvas.width * 0.72));
+      smaller.height = Math.max(1, Math.round(canvas.height * 0.72));
+      smaller
+        .getContext("2d")
+        .drawImage(canvas, 0, 0, smaller.width, smaller.height);
+      const encoded = smaller.toDataURL("image/jpeg", 0.7).split(",")[1];
+      if (!encoded || encoded.length > 560_000) throw Error();
+      return encoded;
+    });
+  } catch {
+    throw Error(
+      "Не удалось подготовить фото. Попробуйте сделать новый снимок или выбрать другой JPEG.",
+    );
+  }
+  const payload = { firstName, lastName, room, photo };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await request("verification/submit", payload);
+    } catch (e) {
+      if (!(e instanceof TypeError) && ![502, 503, 504].includes(e.status))
+        throw e;
+      const current = await state().catch(() => null);
+      if (["pending", "approved"].includes(current?.verification?.status))
+        return current;
+    }
+  }
+  throw Error(
+    "Связь прервалась. Проверьте интернет и попробуйте отправить заявку ещё раз.",
+  );
+}
+export const verificationQueue = () => request("verification/queue");
+export const adminList = (section, page, chat = "") =>
+  request(`admin/${section}${chat ? "/" + encodeURIComponent(chat) : ""}?page=${page}`);
+export const adminAction = (action, id) => request("admin/" + action, { id });
+export const decideCatalogPost = (id, decision) =>
+  request("admin/catalog-review", { id, decision });
+export const decideVerification = (ticket, decision) =>
+  request("verification/review", { ticket, decision });
+export async function verificationImage(ticket) {
+  return privateImage("verification/photo/" + encodeURIComponent(ticket));
+}
+
+export function catalogPhoto(id) {
+  return privateImage("catalog-photo/" + encodeURIComponent(id));
+}
+
+async function privateImage(route) {
+  const res = await apiFetch(route);
+  if (!res.ok) throw Error((await res.json()).error);
+  return res.blob();
 }
