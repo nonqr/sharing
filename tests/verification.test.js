@@ -253,6 +253,10 @@ test(
     assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === rejected), false);
     assert.equal((await request("admin/catalog-review", admin)).result.total, 0);
     assert.equal((await action(applicant, "post", { ...need, title: "6/л/9" })).status, 422);
+    const blockedRequest = await action(applicant, "post", { ...need, title: "Есть bляяя" });
+    assert.equal(blockedRequest.status, 422);
+    assert.equal(blockedRequest.result.error,
+      "Поле содержит слова, ограниченные правилами публикации. При повторных попытках Ваш аккаунт будет заблокирован");
     const requestPost = await action(applicant, "post", need);
     assert.equal(requestPost.status, 200);
     assert.equal(requestPost.result.state.posts[0].status, "free");
