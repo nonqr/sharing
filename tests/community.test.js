@@ -82,12 +82,21 @@ test("Словарь проверяет текст публикации и за�
   assert.throws(() => change(s, owner.id, "post", {
     ...item, type: "swap", exchange: "На гашиш",
   }), { status: 422 });
-  for (const title of ["педик юрист", "бля", "блядь", "Б.Л.Я.Д.Ь", "пeдик", "б л я"]) {
-    assert.throws(() => change(s, owner.id, "post", { kind: "request", title }), { status: 422 });
+  const warning = "Поле содержит слова, ограниченные правилами публикации. При повторных попытках Ваш аккаунт будет заблокирован";
+  for (const title of [
+    "педик юрист", "бля", "блядь", "Б.Л.Я.Д.Ь", "пeдик", "б л я",
+    "бляяя", "блядььь", "бляяять", "blyaaaa", "bliad", "yebat",
+    "xуййй", "pизdaаа", "bляaаа", "6l9", "b_l_y_a",
+  ]) {
+    assert.throws(() => change(s, owner.id, "post", { kind: "request", title }), {
+      status: 422,
+      message: warning,
+    }, title);
   }
   assert.equal(s.posts.length, 0);
-  for (const title of ["Педикюрный набор", "Две детали по 3 рубля", "Ремонт бляхи на ремне", "Тест на кокаинометрию"]) {
+  for (const title of ["Педикюрный набор", "Две детали по 3 рубля", "Ремонт бляхи на ремне", "Тест на кокаинометрию", "Помощь с Bluetooth"]) {
     assert.ok(change(s, owner.id, "post", { ...item, title }));
+    assert.ok(change(s, owner.id, "post", { kind: "request", title }));
   }
 });
 
