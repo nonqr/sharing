@@ -373,7 +373,8 @@ export function change(s, id, action, b, options = {}) {
     if (!b.enabled) {
       s.queue = s.queue.filter(
         (job) =>
-          job.catalogReview || (job.to !== id && (!me.telegram || job.telegram !== me.telegram)),
+          job.catalogReview || job.moderationAlert ||
+          (job.to !== id && (!me.telegram || job.telegram !== me.telegram)),
       );
     }
     return;
