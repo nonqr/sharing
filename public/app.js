@@ -1582,8 +1582,11 @@ document.addEventListener("submit", (e) => {
       }
       if (f.id === "post-form") {
         const draft = { ...b, kind: f.dataset.kind };
-        checkPublication(draft);
-        checkPublicationAvailability(S.posts, S.me, draft);
+        // Live requests must reach the server even when the word filter rejects them.
+        if (demo || draft.kind === "item") {
+          checkPublication(draft);
+          checkPublicationAvailability(S.posts, S.me, draft);
+        }
         const files = [...(f.elements.photos?.files || [])];
         if (files.length > 3)
           throw Error("Можно прикрепить до трёх фотографий");

@@ -78,9 +78,9 @@ test(
         cache: response.headers.get("cache-control"),
       };
     }
-    function login(id) {
+    function login(id, username) {
       const auth_date = String(Math.floor(Date.now() / 1000));
-      const user = JSON.stringify({ id, first_name: "Отображаемое имя" });
+      const user = JSON.stringify({ id, first_name: "Отображаемое имя", username });
       const hash = createHmac("sha256", secret)
         .update("auth_date=" + auth_date + "\nuser=" + user)
         .digest("hex");
@@ -88,11 +88,11 @@ test(
         initData: new URLSearchParams({ auth_date, user, hash }).toString(),
       });
     }
-    function action(actor, action, data) {
-      return request("action", actor, { action, data, operation: crypto.randomUUID() });
+    function action(actor, action, data, operation = crypto.randomUUID()) {
+      return request("action", actor, { action, data, operation });
     }
     const admin = (await login(100)).result;
-    const applicant = (await login(101)).result;
+    const applicant = (await login(101, "test_neighbor")).result;
     const other = (await login(102)).result;
     const profile = { name: "Имя в каталоге", building: 2, floor: 3 };
     const image = Buffer.from([255, 216, 255, 224, 0, 1, 255, 217]);
@@ -256,10 +256,30 @@ test(
     assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === rejected), false);
     assert.equal((await request("admin/catalog-review", admin)).result.total, 0);
     assert.equal((await action(applicant, "post", { ...need, title: "6/л/9" })).status, 422);
-    const blockedRequest = await action(applicant, "post", { ...need, title: "Есть bляяя" });
+    const prohibitedRequest = { ...need, title: "Есть bляяя", telegramUsername: "spoofed_name" };
+    const blockedOperation = crypto.randomUUID();
+    const blockedRequest = await action(applicant, "post", prohibitedRequest, blockedOperation);
     assert.equal(blockedRequest.status, 422);
     assert.equal(blockedRequest.result.error,
       "Поле содержит слова, ограниченные правилами публикации. При повторных попытках Ваш аккаунт будет заблокирован");
+    assert.deepEqual(await action(applicant, "post", prohibitedRequest, blockedOperation), blockedRequest);
+    const moderationNotices = async () => (await readFile(notices, "utf8")).trim().split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((notice) => notice.text.includes("повторно пытается"));
+    assert.equal((await moderationNotices()).length, 0);
+    assert.equal((await action(applicant, "post", prohibitedRequest)).status, 422);
+    assert.equal((await action(applicant, "post", prohibitedRequest)).status, 422);
+    let warnings = [];
+    for (let attempt = 0; attempt < 60 && !warnings.length; attempt++) {
+      await delay(35);
+      warnings = await moderationNotices();
+    }
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].chat_id, 100);
+    assert.match(warnings[0].text, /@test_neighbor \(Telegram ID 101\)/);
+    assert.doesNotMatch(warnings[0].text, /spoofed_name|bляяя/);
+    const publicApplicant = (await request("state", other)).result.users.find(({ id }) => id === applicant.me);
+    assert.equal(publicApplicant.telegramUsername, undefined);
     const requestPost = await action(applicant, "post", need);
     assert.equal(requestPost.status, 200);
     assert.equal(requestPost.result.state.posts[0].status, "free");

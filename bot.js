@@ -1,5 +1,5 @@
 import { change, expirePublications } from "./public/model.js";
-export function startBot({ token, url, db, read, mutate }) {
+export function startBot({ token, url, db, read, mutate, adminIds }) {
   const call = async (method, body) => {
     const res = await fetch(
       "https://api.telegram.org/bot" + token + "/" + method,
@@ -111,11 +111,13 @@ export function startBot({ token, url, db, read, mutate }) {
             n.telegram ? u.telegram === n.telegram : u.id === n.to,
           );
         const recipient = n.telegram || user?.telegram;
+        const adminNotice = n.catalogReview || n.moderationAlert;
         if (
           !state.queue.some((job) => job.id === n.id) ||
           !recipient ||
           user?.blocked ||
-          (!n.catalogReview && user?.notificationsEnabled === false)
+          (adminNotice && !adminIds.has(recipient)) ||
+          (!adminNotice && user?.notificationsEnabled === false)
         ) {
           mutate((s) => {
             s.queue = s.queue.filter((x) => x.id !== n.id);

@@ -14,7 +14,7 @@ import {
 } from "./public/model.js";
 import { telegramAvatar, telegramUser } from "./auth.js";
 import { startBot } from "./bot.js";
-import { moderatePublications, readAdmin, removePublication, reviewCatalogPost } from "./admin.js";
+import { moderatePublications, readAdmin, recordRejectedRequest, removePublication, reviewCatalogPost } from "./admin.js";
 import { MAX_VERIFICATION_BODY, verificationStore } from "./verification.js";
 const root = path.dirname(fileURLToPath(import.meta.url)),
   web = path.join(root, "public");
@@ -180,8 +180,12 @@ const server = http.createServer(async (req, res) => {
           s.users.push(u);
         }
         if (u.blocked) fail(403, "Профиль заблокирован");
-        if (t) u.avatar = telegramAvatar(t.photo_url);
-        else u.verified = true;
+        if (t) {
+          u.avatar = telegramAvatar(t.photo_url);
+          u.telegramUsername = typeof t.username === "string" && /^[a-z0-9_]{1,32}$/i.test(t.username)
+            ? t.username
+            : null;
+        } else u.verified = true;
         db.prepare("INSERT INTO sessions VALUES(?,?,?)").run(
           hash(key),
           u.id,
@@ -289,16 +293,17 @@ const server = http.createServer(async (req, res) => {
         if (!/^[a-f0-9-]{36}$/.test(b.operation || ""))
           fail(400, "Нет идентификатора операции");
         const value = mutate((s) => {
-          if (s.users.find((candidate) => candidate.id === id)?.blocked)
-            fail(403, "Профиль заблокирован");
+          const actor = s.users.find((candidate) => candidate.id === id);
+          if (!actor || actor.blocked) fail(403, "Профиль заблокирован");
           const saved = db
             .prepare("SELECT result FROM operations WHERE actor=? AND id=?")
             .get(id, b.operation);
           if (saved) return JSON.parse(saved.result);
           if (production && b.action === "post" && b.data?.kind === "item" && !adminIds.size)
             fail(503, "Модерация каталога временно недоступна");
-          const result =
-            change(s, id, b.action, b.data, {
+          let result;
+          try {
+            result = change(s, id, b.action, b.data, {
               reviewCatalog: production,
               photoAllowed: (v) =>
                 typeof v === "string" &&
@@ -307,6 +312,12 @@ const server = http.createServer(async (req, res) => {
                   .prepare("SELECT id FROM media WHERE id=? AND owner=?")
                   .get(v.slice(7), id),
             }) ?? null;
+          } catch (error) {
+            if (!production || b.action !== "post" || b.data?.kind !== "request" || error.status !== 422)
+              throw error;
+            recordRejectedRequest(s, actor, adminIds);
+            result = { requestModerationError: error.message };
+          }
           if (production && b.action === "post" && b.data.kind === "item") {
             for (const telegram of adminIds)
               s.queue.push({
@@ -321,6 +332,7 @@ const server = http.createServer(async (req, res) => {
           );
           return result;
         });
+        if (value?.requestModerationError) return json({ error: value.requestModerationError }, 422);
         return json({ value, state: userState(read(), user) });
       }
       fail(404, "Не найдено");
@@ -370,5 +382,5 @@ server.listen(Number(process.env.PORT || 4173), host, () => {
       " • " +
       (production ? "Telegram" : "локальная демонстрация"),
   );
-  if (production) startBot({ token, url: appUrl.href, db, read, mutate });
+  if (production) startBot({ token, url: appUrl.href, db, read, mutate, adminIds });
 });

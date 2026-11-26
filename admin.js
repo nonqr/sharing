@@ -1,7 +1,8 @@
-import { clearCatalogReviewNotice, clearPublicationExpiry } from "./public/model.js";
+import { clearCatalogReviewNotice, clearPublicationExpiry, uid } from "./public/model.js";
 import { publicationIssue } from "./public/moderation.js";
 
 const pageSize = 40;
+const requestModerationWindow = 24 * 60 * 60 * 1000;
 
 function paginate(items, page, summarize) {
   const offset = (page - 1) * pageSize;
@@ -87,4 +88,27 @@ export function moderatePublications(state, fail) {
     if (post.kind === "request" && !post.withdrawn &&
         ["free", "busy", "expired"].includes(post.status) && publicationIssue(post))
       removePublication(state, post.id, fail);
+}
+
+export function recordRejectedRequest(state, user, adminIds, now = Date.now()) {
+  if (!adminIds.size) return;
+  const history = user.requestModeration ??= { attempts: [], alertedAt: null };
+  const cutoff = now - requestModerationWindow;
+  history.attempts = history.attempts.filter((time) => time > cutoff).slice(-2);
+  history.attempts.push(now);
+  if (history.attempts.length < 3 || (history.alertedAt !== null && history.alertedAt > cutoff))
+    return;
+  history.alertedAt = now;
+  const identity = user.telegramUsername
+    ? `@${user.telegramUsername} (Telegram ID ${user.telegram})`
+    : `с Telegram ID ${user.telegram}`;
+  for (const telegram of adminIds)
+    state.queue.push({
+      id: uid(),
+      telegram,
+      moderationAlert: true,
+      tries: 0,
+      next: 0,
+      text: `⚠️ Пользователь ${identity} повторно пытается опубликовать запрос с запрещёнными словами. За последние 24 часа отклонено не менее трёх попыток.`,
+    });
 }

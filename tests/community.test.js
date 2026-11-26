@@ -11,7 +11,7 @@ import {
   expirePublications,
 } from "../public/model.js";
 import { telegramAvatar, telegramUser } from "../auth.js";
-import { moderatePublications, reviewCatalogPost } from "../admin.js";
+import { moderatePublications, recordRejectedRequest, reviewCatalogPost } from "../admin.js";
 function residents() {
   const s = blank();
   s.users = ["Аня", "Игорь", "Пётр"].map((name) => ({
@@ -125,6 +125,21 @@ test("Дубли и лимиты проверяются отдельно для 
   assert.throws(() => change(s, owner, "post", { ...request, title: "Ластик" }), { status: 409, message: /3 запроса/ });
   change(s, owner, "close-request", { post: expiring });
   assert.ok(change(s, owner, "post", request));
+});
+
+test("Предупреждение о запросах приходит после трёх отказов и не чаще раза в сутки", () => {
+  const s = blank(), author = { telegram: 101 }, admins = new Set([100]);
+  const day = 86_400_000;
+  for (const at of [1, day + 1, day + 2]) recordRejectedRequest(s, author, admins, at);
+  assert.equal(s.queue.length, 0);
+  recordRejectedRequest(s, author, admins, day + 3);
+  recordRejectedRequest(s, author, admins, day + 4);
+  assert.equal(s.queue.length, 1);
+  assert.equal(s.queue[0].telegram, 100);
+  assert.match(s.queue[0].text, /Telegram ID 101/);
+  for (const at of [day * 2 + 3, day * 2 + 4, day * 2 + 5])
+    recordRejectedRequest(s, author, admins, at);
+  assert.equal(s.queue.length, 2);
 });
 
 test("Старые нарушения скрываются, активная сделка остаётся доступна в чате", () => {
