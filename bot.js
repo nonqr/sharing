@@ -1,4 +1,4 @@
-import { change, expirePublications, reminders } from "./public/model.js";
+import { change, expirePublications } from "./public/model.js";
 export function startBot({ token, url, db, read, mutate }) {
   const call = async (method, body) => {
     const res = await fetch(
@@ -102,10 +102,7 @@ export function startBot({ token, url, db, read, mutate }) {
     if (sending) return;
     sending = true;
     try {
-      mutate((state) => {
-        reminders(state);
-        expirePublications(state);
-      });
+      mutate((state) => expirePublications(state));
       for (const n of read()
         .queue.filter((n) => n.next <= Date.now())
         .slice(0, 25)) {

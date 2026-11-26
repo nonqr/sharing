@@ -1,4 +1,4 @@
-import { clearCatalogReviewNotice, clearPublicationExpiry, uid } from "./public/model.js";
+import { clearCatalogReviewNotice, clearPublicationExpiry } from "./public/model.js";
 import { publicationIssue } from "./public/moderation.js";
 
 const pageSize = 40;
@@ -80,12 +80,6 @@ export function reviewCatalogPost(state, id, approve, fail) {
   clearCatalogReviewNotice(state, id);
   post.status = approve ? "free" : "rejected-review";
   if (approve) post.activityAt = Date.now();
-  state.queue.push({
-    id: uid(), to: owner.id, tries: 0, next: 0,
-    text: approve
-      ? `Объявление «${post.title}» одобрено и опубликовано в каталоге.`
-      : `Объявление «${post.title}» отклонено модератором.`,
-  });
 }
 
 export function moderatePublications(state, fail) {
