@@ -1,22 +1,44 @@
-import { categories, formats, badgeNames, badgeRules } from "./model.js";
+import { categories, formats, badgeNames, badgeRules, canCompleteRequest } from "./model.js";
 import { icon } from "./icons.js";
-import { login, state, act, photo, demo } from "./client.js";
+import { checkPublication } from "./moderation.js";
+import {
+  login,
+  state,
+  act,
+  photo,
+  demo,
+  submitVerification,
+  verificationQueue,
+  verificationImage,
+  decideVerification,
+  adminList,
+  adminAction,
+  decideCatalogPost,
+  catalogPhoto,
+} from "./client.js";
 const app = document.querySelector("#app"),
   dialog = document.querySelector("#dialog"),
   toastEl = document.querySelector("#toast");
 const tg = window.Telegram?.WebApp;
+const homePage = "board";
+const mainPages = ["board", "catalog", "chats", "profile"];
+const publicationPageSize = 8;
+const catalogPhotoUrls = new Set();
 let S,
-  page = "catalog",
+  page = homePage,
   category = "",
   type = "",
   building = "",
   query = "",
   sort = "new",
   openChat = "",
+  publicationsPage = 1,
   dialogKey = "",
   busy = false,
   timer,
-  afterProfile;
+  afterProfile,
+  verificationObjectUrl,
+  pendingVerifications = [];
 const pages = {
   catalog: ["Каталог", "catalog"],
   board: ["Стол заказов", "board"],
@@ -25,12 +47,12 @@ const pages = {
   profile: ["Мой профиль", "user"],
 };
 const catIcons = [
-  "laptop",
-  "kitchen",
-  "book",
   "tools",
-  "shirt",
+  "laptop",
+  "book",
+  "kitchen",
   "ball",
+  "shirt",
   "more",
 ];
 const esc = (v) =>
@@ -58,6 +80,13 @@ function avatar(person, large = false) {
     "</span>"
   );
 }
+function verifiedMark(person) {
+  return person.verified
+    ? '<span class="verified-mark" role="img" aria-label="Профиль подтверждён" title="Профиль подтверждён">' +
+        icon("check", 13) +
+        "</span>"
+    : "";
+}
 const post = (id) => S.posts.find((x) => x.id === id);
 const chat = (id) => S.chats.find((x) => x.id === id);
 const money = (n) => Number(n).toLocaleString("ru-RU") + " ₽";
@@ -67,10 +96,26 @@ const price = (p) =>
     : p.type === "swap"
       ? p.exchange
       : p.type === "help"
-        ? "Запрос"
+        ? p.price > 0
+          ? money(p.price)
+          : "Бесплатно"
         : money(p.price) + (p.type === "rent" ? " / " + p.unit : "");
-const status = (p) =>
-  ({ free: "Свободно", busy: "Занято", closed: "Закрыто" })[p.status];
+function status(p) {
+  if (p.moderatedAt) return "Удалено";
+  if (p.withdrawn) return "Снято";
+  if (p.fulfilled) return "Выполнено";
+  if (p.kind === "request" && p.status === "busy") return "Ждёт подтверждения";
+  return {
+    free: "Свободно",
+    busy: "Занято",
+    closed: "Закрыто",
+    expired: "Ждёт продления",
+    "pending-review": "На модерации",
+    "rejected-review": "Отклонено модератором",
+  }[p.status];
+}
+const inFeed = (p) =>
+  !p.withdrawn && (p.status === "free" || p.status === "busy");
 const badge = (p) =>
   '<span class="badge ' +
   p.type +
@@ -119,13 +164,15 @@ function toast(text) {
   timer = setTimeout(() => toastEl.classList.remove("show"), 3600);
 }
 function nav(k) {
+  const current = page === k;
+  const active = current || (page === "favorites" && k === "catalog");
   return (
     '<button class="navlink ' +
-    (page === k ? "active" : "") +
+    (active ? "active" : "") +
     '" data-page="' +
     k +
     '" ' +
-    (page === k ? 'aria-current="page"' : "") +
+    (current ? 'aria-current="page"' : "") +
     ">" +
     icon(pages[k][1]) +
     "<span>" +
@@ -134,18 +181,22 @@ function nav(k) {
   );
 }
 function brand() {
-  return '<a class="brand" href="#catalog"><img src="./images/logo.svg" alt=""><span>Керчь<span class="brand-dot">.</span>Шеринг</span></a>';
+  return (
+    '<a class="brand" href="#' +
+    homePage +
+    '"><img src="./images/logo.svg" alt=""><span>Керчь<span class="brand-dot">.</span>Шеринг</span></a>'
+  );
 }
 function render() {
-  const showGeo = ["catalog", "board", "favorites"].includes(page);
+  const showGeo = ["catalog", "favorites"].includes(page);
+  const createLabel = page === "board" ? "Создать запрос" : "Разместить объявление";
   app.innerHTML =
     "<aside>" +
     brand() +
     '<div class="side-group"><div class="overline">Площадка</div>' +
-    nav("catalog") +
     nav("board") +
+    nav("catalog") +
     '</div><div class="side-group"><div class="overline">Личное</div>' +
-    nav("favorites") +
     nav("chats") +
     nav("profile") +
     '</div><div class="side-bottom"><div class="campus-icon">' +
@@ -169,12 +220,14 @@ function render() {
           "pin",
         )
       : "") +
-    '<button class="primary create" data-do="create">' +
+    '<button class="primary create" data-do="create" aria-label="' +
+    createLabel +
+    '">' +
     icon("plus", 17) +
     "<span>" +
-    (page === "board" ? "Создать запрос" : "Разместить объявление") +
+    createLabel +
     '</span></button></div></header><div class="content" id="maincontent"></div></main><nav class="mobile-nav">' +
-    Object.keys(pages).map(nav).join("") +
+    mainPages.map(nav).join("") +
     "</nav>";
   const target = document.querySelector("#maincontent");
   if (page === "catalog")
@@ -183,10 +236,13 @@ function render() {
       catalogTools() +
       '<section id="feed"></section>';
   if (page === "favorites")
-    target.innerHTML = '<h1>Избранное</h1><section id="feed"></section>';
+    target.innerHTML =
+      '<div class="line favorites-heading"><h1>Избранное</h1><button class="secondary" data-page="catalog">К каталогу</button></div><section id="feed"></section>';
   if (page === "board")
     target.innerHTML =
-      '<div class="pageintro"><div class="hero-kicker"><span></span> Запросы соседей</div><h1>Стол заказов<span>.</span></h1><p>Расскажи, что ищешь, или предложи помощь соседу.</p></div><section id="feed"></section>';
+      '<section class="pageintro"><div><h1>Стол заказов<span>.</span></h1><p>Расскажи, что ищешь</p></div>' +
+      '<div class="board-art" aria-hidden="true"><img class="board-lamp" src="./images/lamp.webp" alt="">' +
+      '<img class="board-headphones" src="./images/headphones.webp" alt=""></div></section><section id="feed"></section>';
   if (["catalog", "favorites", "board"].includes(page)) feed();
   if (page === "chats") renderChats();
   if (page === "profile") target.innerHTML = profileContent(me(), true);
@@ -194,11 +250,14 @@ function render() {
 }
 function catalogTools() {
   return (
-    '<div class="searchbox">' +
+    '<div class="catalog-tools"><div class="searchbox">' +
     icon("search", 20) +
-    '<input id="search" type="search" placeholder="Найти вещь в общежитии" value="' +
+    '<input id="search" type="search" placeholder="Найти вещь" value="' +
     esc(query) +
-    '" aria-label="Поиск по названию и описанию"></div><div class="categories">' +
+    '" aria-label="Поиск по названию и описанию"></div>' +
+    '<button class="secondary catalog-favorites" data-page="favorites">' +
+    icon("heart", 18) +
+    'Избранное</button></div><div class="categories">' +
     [
       ["", "Все категории", "catalog"],
       ...categories.map((c, i) => [c, c, catIcons[i]]),
@@ -215,9 +274,9 @@ function catalogTools() {
           esc(key) +
           '"><span class="cat-icon">' +
           icon(ico, 24) +
-          "</span>" +
-          name +
-          "</button>",
+          '</span><span class="cat-label">' +
+          esc(name) +
+          "</span></button>",
       )
       .join("") +
     "</div>"
@@ -236,6 +295,8 @@ function time(at) {
 }
 function productImage(p, index = 0) {
   const src = p.photos?.[index];
+  if (src?.startsWith("/media/") && ["pending-review", "rejected-review"].includes(p.status))
+    return `<img class="upload" data-catalog-photo="${esc(src.slice(7))}" alt="${esc(p.title)}">`;
   return src
     ? '<img class="' +
         (src.startsWith("/images/") ? "cutout" : "upload") +
@@ -296,16 +357,16 @@ function card(p) {
 function feed() {
   const target = document.querySelector("#feed");
   if (!target) return;
+  const board = page === "board";
   const norm = (v) => v.toLowerCase().replaceAll("ё", "е");
-  let rows = S.posts.filter(
+  const rows = S.posts.filter(
     (p) =>
-      (!building || u(p.owner).building === +building) &&
-      (page === "board"
-        ? p.kind === "request" && p.status !== "closed"
-        : p.kind === "item" &&
+      (board
+        ? p.kind === "request" && p.status === "free" && inFeed(p)
+        : (!building || u(p.owner).building === +building) && p.kind === "item" &&
           (page === "favorites"
             ? S.favorites.includes(p.id)
-            : p.status !== "closed" &&
+            : inFeed(p) &&
               (!category || p.category === category) &&
               (!type || p.type === type) &&
               norm(query.trim())
@@ -314,7 +375,8 @@ function feed() {
                   norm(p.title + " " + p.description).includes(w),
                 ))),
   );
-  rows.sort((a, b) =>
+  if (board) rows.reverse().sort((a, b) => a.created - b.created);
+  else rows.sort((a, b) =>
     sort === "cheap"
       ? (a.price || 0) - (b.price || 0) || b.created - a.created
       : sort === "old"
@@ -331,7 +393,7 @@ function feed() {
     ' <span class="count">' +
     rows.length +
     "</span></h2>" +
-    select(
+    (board ? "" : select(
       "sort",
       [
         ["new", "Сначала новые"],
@@ -340,7 +402,7 @@ function feed() {
       ],
       sort,
       "sort",
-    ) +
+    )) +
     "</div>";
   const filters =
     page === "catalog"
@@ -387,15 +449,15 @@ function feed() {
                 time(p.created) +
                 "</div><h3>" +
                 esc(p.title) +
-                "</h3><p>" +
-                esc(p.description) +
-                '</p><button class="secondary" ' +
+                '</h3><div class="request-footer"><span class="request-price">' +
+                esc(price(p)) +
+                '</span><button class="secondary" ' +
                 (p.owner === S.me ? "data-post" : "data-contact") +
                 '="' +
                 p.id +
                 '">' +
                 (p.owner === S.me ? "Мой запрос" : "Предложить помощь") +
-                "</button></div>",
+                "</button></div></div>",
             )
             .join("") +
           "</div>"
@@ -410,12 +472,38 @@ function feed() {
             ? "Нажмите сердечко на карточке вещи."
             : page === "catalog"
               ? "Попробуйте другой запрос или фильтр."
-              : "Создайте первый запрос в своём корпусе.",
+              : "Создайте первый запрос.",
         ));
 }
 const lockedDialog = () =>
   dialogKey === "registration" || dialogKey === "tutorial";
+function releaseVerificationImage() {
+  if (verificationObjectUrl) URL.revokeObjectURL(verificationObjectUrl);
+  verificationObjectUrl = undefined;
+  for (const url of catalogPhotoUrls) URL.revokeObjectURL(url);
+  catalogPhotoUrls.clear();
+}
+
+function loadCatalogPhotos(container) {
+  for (const image of container.querySelectorAll("img[data-catalog-photo]")) {
+    const id = image.dataset.catalogPhoto;
+    delete image.dataset.catalogPhoto;
+    catalogPhoto(id).then((blob) => {
+      if (!image.isConnected || !dialog.open) return;
+      const url = URL.createObjectURL(blob);
+      catalogPhotoUrls.add(url);
+      image.src = url;
+    }).catch(() => {
+      image.alt = "Фото недоступно";
+    });
+  }
+}
+
+dialog.addEventListener("toggle", (event) => {
+  if (event.target.matches("details[open]")) loadCatalogPhotos(event.target);
+}, true);
 function modal(title, inner, key) {
+  releaseVerificationImage();
   dialogKey = key;
   dialog.dataset.screen = key;
   dialog.innerHTML =
@@ -439,6 +527,8 @@ function modal(title, inner, key) {
 }
 function close(completed = false) {
   if (lockedDialog() && !completed) return;
+  releaseVerificationImage();
+  pendingVerifications = [];
   dialog.close();
   dialogKey = "";
   afterProfile = null;
@@ -446,7 +536,7 @@ function close(completed = false) {
 }
 function syncBack() {
   if (tg?.initData) {
-    if (!lockedDialog() && (dialog.open || page !== "catalog"))
+    if (!lockedDialog() && (dialog.open || page !== homePage))
       tg.BackButton.show();
     else tg.BackButton.hide();
     if (tg.isVersionAtLeast("6.2")) {
@@ -457,21 +547,23 @@ function syncBack() {
 }
 function back() {
   if (dialog.open) close();
-  else navigate("catalog");
+  else navigate(page === "favorites" ? "catalog" : homePage);
 }
 tg?.BackButton?.onClick(back);
-function navigate(next) {
+function navigate(next, push = true) {
   if (lockedDialog()) return;
-  if (!pages[next]) next = "catalog";
+  if (!Object.hasOwn(pages, next)) next = homePage;
   if (dialog.open) close();
   page = next;
-  if (location.hash !== "#" + next) history.pushState(null, "", "#" + next);
+  if (push && location.hash !== "#" + next)
+    history.pushState(null, "", "#" + next);
   render();
   window.scrollTo(0, 0);
 }
 function detail(id) {
-  const p = post(id),
-    owner = u(p.owner);
+  const p = post(id);
+  if (!p || p.hidden) return;
+  const owner = u(p.owner);
   modal(
     p.title,
     '<div class="detail">' +
@@ -498,11 +590,10 @@ function detail(id) {
       owner.building +
       " · " +
       owner.floor +
-      " этаж · " +
-      esc(p.category) +
-      '</small><p class="wrap">' +
-      esc(p.description) +
-      "</p>" +
+      " этаж" +
+      (p.kind === "item" ? " · " + esc(p.category) : "") +
+      "</small>" +
+      (p.description ? '<p class="wrap">' + esc(p.description) + "</p>" : "") +
       (p.deposit ? "<p>Залог " + money(p.deposit) + "</p>" : "") +
       (p.temporary ? "<p>Временный обмен с возвратом</p>" : "") +
       (p.delivery
@@ -516,6 +607,7 @@ function detail(id) {
       avatar(owner) +
       "<span><b>" +
       esc(owner.name) +
+      verifiedMark(owner) +
       "</b><small>" +
       (owner.rating ? owner.rating.toFixed(1) + " ★" : "Пока нет оценок") +
       " · " +
@@ -524,7 +616,7 @@ function detail(id) {
       owner.badges
         .map((b) => '<span class="chip">' + esc(b) + "</span>")
         .join("") +
-      (p.owner !== S.me && p.status !== "closed"
+      (p.owner !== S.me && inFeed(p) && (p.kind !== "request" || p.status === "free")
         ? '<button class="primary wide" data-contact="' +
           p.id +
           '">' +
@@ -532,9 +624,27 @@ function detail(id) {
           (p.kind === "request" ? "Предложить помощь" : "Написать") +
           "</button>"
         : "") +
+      (p.owner === S.me && (inFeed(p) || ["expired", "pending-review"].includes(p.status))
+        ? (p.status === "expired"
+            ? "<p>Публикация скрыта из ленты из-за неактивности.</p>"
+            : "") +
+          '<div class="publication-actions">' +
+          (canCompleteRequest(p)
+            ? '<button class="primary" data-close-request="' + p.id + '">Помощь получена</button>'
+            : "") +
+          (p.status === "expired"
+            ? '<button class="primary" data-renew-publication="' +
+              p.id +
+              '">Ещё актуально (продлить)</button>'
+            : "") +
+          '<button class="secondary" data-withdraw-publication="' +
+          p.id +
+          '">Снять с публикации</button></div>'
+        : "") +
       "</div>",
     "detail",
   );
+  loadCatalogPhotos(dialog);
 }
 function field(label, input) {
   return '<label class="field"><span>' + label + "</span>" + input + "</label>";
@@ -604,7 +714,7 @@ function registrationGuide(step = 0) {
       '</p><div class="guide-actions"><button class="secondary" data-do="' +
       (last ? 'guide-back">Назад' : 'guide-done">Пропустить') +
       '</button><button class="primary" data-do="' +
-      (last ? 'guide-done">В каталог' : 'guide-next">Далее') +
+      (last ? 'guide-done">К запросам' : 'guide-next">Далее') +
       "</button></div>",
     "tutorial",
   );
@@ -615,6 +725,19 @@ function withProfile(fn) {
 }
 function formPost() {
   const request = page === "board";
+  if (!me().verified) {
+    const details = S.verification;
+    modal(
+      "Нужна верификация",
+      details?.status === "pending"
+        ? "<p>Заявка на проверке. Публикации станут доступны после одобрения.</p>"
+        : details?.enabled
+          ? '<p>Подтвердите, что живёте в общежитии.</p><button class="primary" data-do="verify">Пройти верификацию</button>'
+          : "<p>Верификация временно недоступна.</p>",
+      "publish-access",
+    );
+    return;
+  }
   modal(
     request ? "Новый запрос" : "Новое объявление",
     '<form id="post-form" data-kind="' +
@@ -626,22 +749,25 @@ function formPost() {
           (request ? "Нужен фен до вечера" : "Например, настольная лампа") +
           '">',
       ) +
-      field(
-        "Описание",
-        '<textarea name="description" required maxlength="2500" rows="3" placeholder="Условия и важные детали"></textarea>',
-      ) +
-      field(
-        "Категория",
-        '<select name="category">' +
-          options(
-            categories.map((c) => [c, c]),
-            category,
-          ) +
-          "</select>",
-      ) +
       (request
-        ? ""
+        ? field(
+            "Стоимость, ₽",
+            '<input name="price" type="number" inputmode="numeric" min="0" max="9999999" step="1" placeholder="Бесплатно">',
+          )
         : field(
+            "Описание",
+            '<textarea name="description" required maxlength="2500" rows="3" placeholder="Условия и важные детали"></textarea>',
+          ) +
+          field(
+            "Категория",
+            '<select name="category">' +
+              options(
+                categories.map((c) => [c, c]),
+                category,
+              ) +
+              "</select>",
+          ) +
+          field(
             "Тип сделки",
             '<select name="type" id="formtype">' +
               options(Object.entries(formats), "sale") +
@@ -653,7 +779,9 @@ function formPost() {
             '<input type="file" name="photos" accept="image/*" multiple>',
           ) +
           '<label class="check"><input type="checkbox" name="delivery">Готов принести к двери</label>') +
-      '<button class="primary wide">Опубликовать</button></form>',
+      '<button class="primary wide">' +
+      (request || demo ? "Опубликовать" : "Отправить на модерацию") +
+      '</button></form>',
     "create",
   );
   if (!request) terms();
@@ -688,14 +816,221 @@ function terms() {
         '<label class="check"><input type="checkbox" name="temporary">Временный обмен с возвратом</label>'
       : "");
 }
+function verificationBanner() {
+  const details = S.verification;
+  if (!details) return "";
+  if (details.canReview)
+    return '<section class="sheet verification-banner"><button class="secondary" data-do="admin">Админ-панель</button></section>';
+  const status = details.status;
+  if (me().verified) return "";
+  const description = {
+    unverified:
+      "Подтверди, что живёшь в общежитии, чтобы создавать объявления и запросы.",
+    pending: "Заявка отправлена. Статус появится здесь после проверки.",
+    rejected:
+      "Заявка отклонена. Проверь имя, фамилию и читаемость фотографии и отправь заявку снова.",
+  }[status];
+  const canSubmit =
+    details.enabled &&
+    me().building &&
+    (status === "unverified" || status === "rejected");
+  return (
+    '<section class="sheet verification-banner"><div><h3>Верификация профиля</h3><p>' +
+    (details.enabled ? description : "Верификация временно недоступна.") +
+    '</p></div><div class="verification-actions">' +
+    (canSubmit
+      ? '<button class="primary" data-do="verify">' +
+        (status === "rejected" ? "Подать повторно" : "Пройти верификацию") +
+        "</button>"
+      : "") +
+    "</div></section>"
+  );
+}
+function verificationForm() {
+  modal(
+    "Верификация профиля",
+    '<form id="verification-form"><p>Сфотографируй студенческий билет на фоне двери своей комнаты.</p>' +
+      '<div class="formrow">' +
+      field(
+        "Фамилия",
+        '<input name="lastName" maxlength="60" autocomplete="family-name" required>',
+      ) +
+      field(
+        "Имя",
+        '<input name="firstName" maxlength="60" autocomplete="given-name" required>',
+      ) +
+      "</div>" +
+      field(
+        "Номер комнаты",
+        '<input name="room" maxlength="12" placeholder="Например, 205А" required>',
+      ) +
+      field(
+        "Фото студенческого билета",
+        '<input name="evidence" type="file" accept="image/*" capture="environment" required>',
+      ) +
+      '<p class="verification-privacy"><b>Конфиденциально.</b> Имя, фамилию, номер комнаты и фото увидит только проверяющий. После решения фото и данные заявки удаляются. За обман профиль блокируется.</p>' +
+      '<button type="submit" class="primary wide">Отправить на проверку</button></form>',
+    "verification",
+  );
+}
+const adminSections = {
+  "catalog-review": "Модерация каталога",
+  users: "Участники", posts: "Объявления и запросы", chats: "Чаты",
+};
+const adminBack = '<button class="textbtn" data-do="admin">К разделам</button>';
+
+function openAdmin() {
+  if (!S.verification?.canReview) return;
+  pendingVerifications = [];
+  modal(
+    "Админ-панель",
+    '<div class="admin-list"><button class="rowlink" data-do="verification-queue">Проверить заявки</button>' +
+      Object.entries(adminSections).map(([section, title]) =>
+        `<button class="rowlink" data-admin-section="${section}">${title}</button>`,
+      ).join("") + "</div>",
+    "admin",
+  );
+}
+
+function adminRow(section, item) {
+  if (section === "users") {
+    const statuses = { unverified: "Без верификации", pending: "На проверке", approved: "Верифицирован", rejected: "Заявка отклонена" };
+    const location = item.building ? `Корпус ${item.building} · этаж ${item.floor}` : "Без регистрации";
+    return `<div class="admin-row"><div><b>${esc(item.name)}</b><small>${location} · ${item.blocked ? "Заблокирован" : statuses[item.verification]}</small></div>${item.canBlock ? `<button class="secondary danger" data-admin-block="${esc(item.id)}">Заблокировать</button>` : ""}</div>`;
+  }
+  if (section === "posts" || section === "catalog-review") {
+    const kind = item.kind === "request" ? "Запрос" : "Объявление";
+    const displayStatus = item.authorBlocked && !item.moderatedAt ? "Автор заблокирован" : status(item);
+    const pictures = !item.moderatedAt && !item.authorBlocked && item.photos?.length
+      ? '<div class="gallery">' + item.photos.map((_, index) => `<div>${productImage(item, index)}</div>`).join("") + "</div>"
+      : "";
+    const actions = section === "catalog-review"
+      ? `<div class="publication-actions">
+          <button class="primary" data-catalog-review="approve" data-review-post="${esc(item.id)}">Одобрить</button>
+          <button class="secondary danger" data-catalog-review="reject" data-review-post="${esc(item.id)}">Отклонить</button>
+        </div>`
+      : item.moderatedAt ? "" : `<button class="secondary danger" data-admin-remove="${esc(item.id)}">Удалить публикацию</button>`;
+    return `<details class="admin-row"><summary><b>${esc(item.title)}</b><small>${kind} · ${esc(item.author)} · ${displayStatus}</small></summary><div class="admin-post"><small>${esc(new Date(item.created).toLocaleString("ru-RU"))} · ${esc(item.category)} · ${esc(price(item))}</small>${item.description ? `<p class="wrap">${esc(item.description)}</p>` : ""}${pictures}${actions}</div></details>`;
+  }
+  return `<button class="rowlink" data-admin-chat="${esc(item.id)}"><b>${esc(item.title)}</b><small>${esc(item.owner)} и ${esc(item.guest)} · сообщений ${item.count}</small></button>`;
+}
+
+async function showAdminList(section, index = 1, thread = "") {
+  if (!S.verification?.canReview || !Object.hasOwn(adminSections, section)) return;
+  const previousScreen = dialogKey;
+  const data = await adminList(section, index, thread);
+  if (dialogKey !== previousScreen) return;
+  const pager = [index > 1 && [index - 1, "Назад"], data.hasNext && [index + 1, "Далее"]]
+    .filter(Boolean)
+    .map(([number, label]) => `<button class="secondary" data-admin-section="${section}" data-admin-index="${number}" data-admin-thread="${esc(thread)}">${label}</button>`)
+    .join("");
+  const rows = thread
+    ? data.items.map((message) => `<div class="admin-row admin-message"><b>${esc(message.name)}</b><small>${esc(new Date(message.at).toLocaleString("ru-RU"))}</small><p>${esc(message.text)}</p></div>`).join("")
+    : data.items.map((item) => adminRow(section, item)).join("");
+  modal(
+    thread ? data.title : adminSections[section],
+    (thread
+      ? '<button class="textbtn" data-admin-section="chats">К списку чатов</button>' +
+        `<p class="admin-participants">${esc(data.owner)} и ${esc(data.guest)}</p>`
+      : adminBack) +
+      '<div class="admin-list">' + (rows || "<p>Записей пока нет.</p>") + "</div>" +
+      (pager ? `<div class="admin-pager">${pager}</div>` : ""),
+    "admin-list",
+  );
+  dialog.dataset.adminIndex = index;
+}
+
+async function openVerificationQueue() {
+  const previousScreen = dialogKey;
+  const queue = await verificationQueue();
+  if (dialogKey !== previousScreen) return;
+  pendingVerifications = queue;
+  modal(
+    "Заявки на верификацию",
+    adminBack + '<div class="admin-list">' + (pendingVerifications.length
+      ? pendingVerifications
+          .map(
+            (item) =>
+              '<button class="rowlink" data-verification-ticket="' +
+              esc(item.ticket) +
+              '">' +
+              esc(item.lastName + " " + item.firstName) +
+              (item.user === S.me ? " · ваша заявка" : "") +
+              "<small>" +
+              new Date(item.submitted).toLocaleDateString("ru-RU") +
+              "</small></button>",
+          )
+          .join("")
+      : "<p>Новых заявок нет.</p>") + "</div>",
+    "verification-queue",
+  );
+}
+async function reviewVerification(ticket) {
+  const item = pendingVerifications.find((entry) => entry.ticket === ticket);
+  if (!item) return;
+  const blob = await verificationImage(ticket);
+  if (dialogKey !== "verification-queue") return;
+  const resident = u(item.user);
+  modal(
+    "Проверка заявки",
+    '<button class="textbtn" data-do="verification-queue">К списку заявок</button><form id="verification-review" data-ticket="' +
+      esc(ticket) +
+      '">' +
+      '<div class="verification-review-heading"><h3>' +
+      esc(item.lastName + " " + item.firstName) +
+      "</h3>" +
+      (resident
+        ? "<p>Корпус " +
+          resident.building +
+          " · этаж " +
+          resident.floor +
+          " · комната " +
+          esc(item.room || "не указана в старой заявке") +
+          "</p>"
+        : "") +
+      '</div><img class="verification-photo" alt="Студенческий билет на фоне двери">' +
+      '<div class="verification-actions">' +
+      '<button type="submit" class="primary" value="approved">Одобрить</button>' +
+      '<button type="submit" class="secondary" value="rejected">Отклонить</button>' +
+    (!item.reviewer
+        ? '<button type="submit" class="secondary danger" value="blocked">Заблокировать за обман</button>'
+        : "") +
+      "</div></form>",
+    "verification-review",
+  );
+  verificationObjectUrl = URL.createObjectURL(blob);
+  dialog.querySelector(".verification-photo").src = verificationObjectUrl;
+}
+function myPublications() {
+  const posts = S.posts.filter((p) => p.owner === S.me && !p.hidden);
+  const pages = Math.max(1, Math.ceil(posts.length / publicationPageSize));
+  publicationsPage = Math.min(Math.max(1, publicationsPage), pages);
+  const start = (publicationsPage - 1) * publicationPageSize;
+  const pager = pages > 1
+    ? `<nav class="publication-pager" aria-label="Страницы публикаций">
+        <button class="secondary" data-publications-page="-1" ${publicationsPage === 1 ? "disabled" : ""}>Назад</button>
+        <small role="status">Страница ${publicationsPage} из ${pages}</small>
+        <button class="secondary" data-publications-page="1" ${publicationsPage === pages ? "disabled" : ""}>Далее</button>
+      </nav>`
+    : "";
+  const rows = posts.slice(start, start + publicationPageSize).map((p) =>
+    `<button class="rowlink" data-post="${esc(p.id)}">${esc(p.title)}
+      <small>${p.kind === "request" ? "Запрос" : "Объявление"} · ${status(p)}</small>
+    </button>`,
+  ).join("");
+  return `<section class="sheet" id="my-publications"><h3 tabindex="-1">Мои публикации</h3>
+    ${pager}${rows || "<p>Здесь появятся ваши вещи и запросы.</p>"}
+  </section>`;
+}
+
 function profileContent(m, own) {
-  const reviews = S.reviews.filter((r) => r.to === m.id),
-    ownPosts = S.posts.filter((p) => p.owner === m.id);
+  const reviews = S.reviews.filter((r) => r.to === m.id);
   return (
     '<div class="profile-top">' +
     avatar(m, true) +
     "<div><h1>" +
     esc(m.name) +
+    verifiedMark(m) +
     '</h1><small class="metadata">' +
     (m.building
       ? "Корпус " + m.building + " · " + m.floor + " этаж"
@@ -706,7 +1041,9 @@ function profileContent(m, own) {
         icon("edit", 16) +
         " Изменить</button>"
       : "") +
-    '</div><div class="profile-grid"><section class="sheet"><h3>Репутация</h3><p>' +
+    "</div>" +
+    (own ? verificationBanner() : "") +
+    '<div class="profile-grid"><section class="sheet"><h3>Репутация</h3><p>' +
     (m.rating ? m.rating.toFixed(1) + " ★" : "Пока нет оценок") +
     " · Завершено сделок: " +
     m.count +
@@ -752,24 +1089,7 @@ function profileContent(m, own) {
           .join("")
       : "<p>Отзывы появятся после первых сделок.</p>") +
     "</section></div>" +
-    (own
-      ? '<section class="sheet"><h3>Мои публикации</h3>' +
-        (ownPosts.length
-          ? ownPosts
-              .map(
-                (p) =>
-                  '<button class="rowlink" data-post="' +
-                  p.id +
-                  '">' +
-                  esc(p.title) +
-                  "<small>" +
-                  status(p) +
-                  "</small></button>",
-              )
-              .join("")
-          : "<p>Здесь появятся ваши вещи и запросы.</p>") +
-        "</section>"
-      : "") +
+    (own ? myPublications() : "") +
     (own && demo
       ? '<section class="sheet demo"><h3>Демонстрационный режим</h3>' +
         field(
@@ -787,28 +1107,48 @@ function profileContent(m, own) {
         "</section>"
       : "") +
     (own && !demo
-      ? '<button class="secondary" data-do="notify">Разрешить уведомления бота</button>'
+      ? '<section class="sheet notification-setting"><label class="line"><b>Уведомления бота</b>' +
+        '<input type="checkbox" role="switch" id="bot-notifications"' +
+        (S.notificationsEnabled ? " checked" : "") +
+        "></label><small>Чтобы получать сообщения, нажмите «Старт» в чате с ботом.</small></section>"
+      : "") +
+    (own && !demo ? '<p class="chat-privacy">Администратор может читать переписку для модерации.</p>' : "") +
+    (own && S.supportUrl
+      ? '<div class="support-footer"><a class="secondary support-link" target="_blank" rel="noopener noreferrer" href="' +
+        esc(S.supportUrl) +
+        '">' +
+        icon("chat", 18) +
+        " Поддержка</a></div>"
       : "")
   );
 }
-function chatPanel(c) {
+function chatPanel(c, activated) {
   const p = post(c.post),
     other = u(c.owner === S.me ? c.guest : c.owner),
     reviewed = S.reviews.some((r) => r.chat === c.id && r.from === S.me);
   let actions = "";
-  if (c.status === "talk" && c.owner === S.me && p.status === "free")
+  const confirmLabel = p.kind === "request"
+    ? c.owner === S.me ? "Помощь получена" : "Подтвердить помощь"
+    : "Завершить сделку";
+  const confirmButton = `<button class="secondary" data-confirm="${c.id}">${confirmLabel}</button>`;
+  if (c.status === "talk" && canCompleteRequest(p) && !c.otherBlocked)
+    actions = confirmButton;
+  if (c.status === "talk" && p.kind === "request" && p.status === "closed")
+    actions = '<span role="status">Запрос закрыт</span>';
+  if (c.status === "talk" && p.kind === "request" && p.status === "busy" && !p.withdrawn)
+    actions = '<span role="status">Помощь подтверждают в другом чате</span>';
+  if (c.status === "talk" && p.kind === "item" && c.owner === S.me && p.status === "free" && !p.withdrawn && !c.otherBlocked)
     actions =
       '<button class="secondary" data-start="' +
       c.id +
       '">Начать сделку</button>';
-  if (c.status === "active")
-    actions = c.confirmed.includes(S.me)
-      ? "<small>Ждём подтверждения соседа</small>"
-      : '<button class="secondary" data-confirm="' +
-        c.id +
-        '">' +
-        (p.type === "rent" ? "Подтвердить возврат" : "Подтвердить завершение") +
-        "</button>";
+  if (c.status === "active") {
+    actions = `<span role="status" class="deal-started${activated ? " deal-flash" : ""}">${icon("check", 16)} Сделка начата</span>` +
+      (c.confirmed.includes(S.me)
+        ? '<span role="status" class="deal-waiting">Ждём подтверждения соседа</span>'
+        : confirmButton);
+  }
+  if (c.status === "cancelled") actions = '<span role="status">Сделка отменена</span>';
   if (c.status === "closed" && !reviewed)
     actions =
       '<button class="secondary" data-review="' +
@@ -817,20 +1157,11 @@ function chatPanel(c) {
   return (
     '<div class="chat-panel sheet"><div class="line"><b>' +
     esc(other.name) +
-    '</b><button class="textbtn" data-post="' +
-    p.id +
-    '">' +
-    esc(p.title) +
-    '</button></div><div class="dealstate"><span>' +
-    {
-      talk: "Обсуждение условий",
-      active: "Сделка в процессе",
-      closed: "Сделка закрыта",
-    }[c.status] +
-    "</span>" +
-    actions +
-    "</div>" +
-    (c.due
+    '</b>' +
+    (p.hidden ? `<small>${esc(p.title)}</small>` : `<button class="textbtn" data-post="${p.id}">${esc(p.title)}</button>`) +
+    '</div>' +
+    (actions ? '<div class="dealstate">' + actions + '</div>' : "") +
+    (c.due && c.status === "active"
       ? "<small>Возврат до " +
         esc(new Date(c.due).toLocaleString("ru-RU")) +
         " · Залог " +
@@ -855,17 +1186,18 @@ function chatPanel(c) {
           )
           .join("")
       : '<p class="quiet">Обсудите время и место встречи.</p>') +
-    '</div><form id="message-form"><input aria-label="Сообщение" name="text" required maxlength="2000" placeholder="Сообщение соседу"><button class="primary" aria-label="Отправить">' +
-    icon("send", 18) +
-    "</button></form></div>"
+    '</div>' +
+    (c.otherBlocked ? "" : '<form id="message-form"><input aria-label="Сообщение" name="text" required maxlength="2000" placeholder="Сообщение соседу"><button class="primary" aria-label="Отправить">' + icon("send", 18) + '</button></form>') +
+    (c.status === "active" ? "" : `<div class="chat-footer"><button class="textbtn delete-chat" data-delete-chat="${c.id}">Удалить чат у себя</button></div>`) +
+    "</div>"
   );
 }
-function renderChats() {
+function renderChats(activated = "") {
   const target = document.querySelector("#maincontent");
   const c = chat(openChat) || S.chats[0];
   openChat = c?.id || "";
   target.innerHTML =
-    "<h1>Сообщения</h1>" +
+    '<h1 class="messages-heading">Сообщения</h1>' +
     (c
       ? '<div class="chat-layout"><div class="chat-list">' +
         S.chats
@@ -883,7 +1215,7 @@ function renderChats() {
           )
           .join("") +
         "</div>" +
-        chatPanel(c) +
+        chatPanel(c, c.id === activated) +
         "</div>"
       : empty(
           "Пока нет диалогов",
@@ -904,6 +1236,10 @@ async function contact(id) {
 function dealForm(id, op) {
   const c = chat(id),
     p = post(c.post);
+  if (op !== "review" && (p.type !== "rent" || (op === "confirm" && c.owner !== S.me))) {
+    guarded(() => applyDeal(op, { chat: id }));
+    return;
+  }
   let f = "";
   if (op === "start" && p.type === "rent")
     f =
@@ -935,22 +1271,26 @@ function dealForm(id, op) {
   modal(
     {
       start: "Начать сделку",
-      confirm: "Подтвердить завершение",
+      confirm: "Завершить сделку",
       review: "Оставить отзыв",
     }[op],
     '<form id="deal-form" data-chat="' +
       id +
       '" data-op="' +
       op +
-      '"><p>' +
-      esc(p.title) +
-      "</p>" +
+      '">' +
       f +
       '<button class="primary wide">' +
-      (op === "review" ? "Опубликовать отзыв" : "Подтвердить") +
+      ({ start: "Начать сделку", confirm: "Завершить сделку", review: "Опубликовать отзыв" })[op] +
       "</button></form>",
     "deal",
   );
+}
+async function applyDeal(action, data) {
+  const before = chat(data.chat)?.status;
+  await commit(action, data);
+  if (dialogKey === "deal") close();
+  if (page === "chats") renderChats(before === "talk" && chat(data.chat)?.status === "active" ? data.chat : "");
 }
 async function guarded(fn) {
   if (busy) return;
@@ -966,12 +1306,19 @@ async function guarded(fn) {
   }
 }
 document.addEventListener("click", (e) => {
-  const b = e.target.closest("button,a.brand");
+  const b = e.target.closest("button,a.brand,a.support-link");
   if (!b) return;
   const d = b.dataset;
+  if (b.matches("a.support-link")) {
+    if (tg?.initData && tg.isVersionAtLeast("6.1")) {
+      e.preventDefault();
+      tg.openTelegramLink(b.href);
+    }
+    return;
+  }
   if (b.matches("a.brand")) {
     e.preventDefault();
-    navigate("catalog");
+    navigate(homePage);
     return;
   }
   if (d.page) {
@@ -1004,7 +1351,7 @@ document.addEventListener("click", (e) => {
       if (next) {
         render();
         next();
-      } else navigate("catalog");
+      } else navigate(homePage);
     });
     return;
   }
@@ -1016,12 +1363,79 @@ document.addEventListener("click", (e) => {
     profileForm();
     return;
   }
-  if (d.do === "notify") {
-    if (tg?.isVersionAtLeast("6.9"))
-      tg.requestWriteAccess((ok) =>
-        toast(ok ? "Уведомления разрешены" : "Уведомления выключены"),
-      );
-    else toast("Откройте личный чат с ботом и нажмите «Старт»");
+  if (d.do === "verify") {
+    verificationForm();
+    return;
+  }
+  if (d.do === "admin") {
+    openAdmin();
+    return;
+  }
+  if (d.adminSection || d.adminChat) {
+    guarded(() => showAdminList(d.adminSection || "chats", Number(d.adminIndex || 1), d.adminChat || d.adminThread));
+    return;
+  }
+  if (d.catalogReview) {
+    guarded(async () => {
+      const approve = d.catalogReview === "approve";
+      if (!window.confirm(approve ? "Опубликовать объявление в каталоге?" : "Отклонить объявление?")) return;
+      await decideCatalogPost(d.reviewPost, d.catalogReview);
+      S = await state();
+      render();
+      if (dialog.open) await showAdminList("catalog-review", Number(dialog.dataset.adminIndex || 1));
+      toast(approve ? "Объявление опубликовано" : "Объявление отклонено");
+    });
+    return;
+  }
+  if (d.adminBlock || d.adminRemove) {
+    guarded(async () => {
+      const block = Boolean(d.adminBlock);
+      if (!window.confirm(block ? "Заблокировать участника и скрыть его публикации?" : "Удалить публикацию из приложения?")) return;
+      const index = Number(dialog.dataset.adminIndex || 1);
+      await adminAction(block ? "block" : "remove-post", d.adminBlock || d.adminRemove);
+      S = await state();
+      render();
+      if (dialog.open) await showAdminList(block ? "users" : "posts", index);
+    });
+    return;
+  }
+  if (d.do === "verification-queue") {
+    guarded(openVerificationQueue);
+    return;
+  }
+  if (d.verificationTicket) {
+    guarded(() => reviewVerification(d.verificationTicket));
+    return;
+  }
+  if (d.publicationsPage) {
+    const section = b.closest("#my-publications");
+    publicationsPage += Number(d.publicationsPage);
+    section.outerHTML = myPublications();
+    const updated = document.querySelector("#my-publications");
+    (updated.querySelector(`[data-publications-page="${d.publicationsPage}"]:enabled`) ||
+      updated.querySelector("h3")).focus({ preventScroll: true });
+    return;
+  }
+  if (d.closeRequest) {
+    guarded(async () => {
+      if (!window.confirm("Закрыть запрос и убрать его со Стола заказов?")) return;
+      await commit("close-request", { post: d.closeRequest });
+      close();
+      render();
+      toast("Запрос закрыт");
+    });
+    return;
+  }
+  if (d.renewPublication || d.withdrawPublication) {
+    guarded(async () => {
+      const renew = Boolean(d.renewPublication);
+      await commit(renew ? "renew-publication" : "withdraw-publication", {
+        post: d.renewPublication || d.withdrawPublication,
+      });
+      close();
+      render();
+      toast(renew ? "Публикация снова в ленте" : "Публикация снята");
+    });
     return;
   }
   if (d.post) {
@@ -1035,6 +1449,28 @@ document.addEventListener("click", (e) => {
   if (d.chat) {
     openChat = d.chat;
     renderChats();
+    return;
+  }
+  if (d.deleteChat) {
+    modal(
+      "Удалить чат у себя?",
+      "<p>Диалог исчезнет из вашего списка. Если сосед напишет снова, откроется чат с новым сообщением.</p>" +
+        '<div class="chat-delete-actions"><button class="secondary" data-do="close">Отмена</button>' +
+        '<button class="primary" data-confirm-delete-chat="' +
+        esc(d.deleteChat) +
+        '">Удалить</button></div>',
+      "delete-chat",
+    );
+    return;
+  }
+  if (d.confirmDeleteChat) {
+    guarded(async () => {
+      await commit("delete-chat", { chat: d.confirmDeleteChat });
+      if (openChat === d.confirmDeleteChat) openChat = "";
+      close();
+      renderChats();
+      toast("Чат удалён из вашего списка");
+    });
     return;
   }
   if (d.contact) {
@@ -1059,6 +1495,21 @@ document.addEventListener("input", (e) => {
 });
 document.addEventListener("change", (e) => {
   const t = e.target;
+  if (t.id === "bot-notifications") {
+    const enabled = t.checked;
+    t.checked = S.notificationsEnabled;
+    guarded(async () => {
+      t.disabled = true;
+      try {
+        await commit("notifications", { enabled });
+        render();
+        toast(enabled ? "Уведомления включены" : "Уведомления выключены");
+      } finally {
+        t.disabled = false;
+      }
+    });
+    return;
+  }
   if (t.id === "building") {
     building = t.value;
     feed();
@@ -1071,6 +1522,7 @@ document.addEventListener("change", (e) => {
   if (t.id === "demo-user")
     guarded(async () => {
       S = await login(t.value);
+      publicationsPage = 1;
       openChat = "";
       render();
       showWelcome();
@@ -1082,9 +1534,37 @@ document.addEventListener("submit", (e) => {
     fd = new FormData(f),
     b = Object.fromEntries(fd);
   guarded(async () => {
-    const btn = f.querySelector("button[type=submit],button:last-child");
+    const btn =
+      e.submitter || f.querySelector("button[type=submit],button:last-child");
     if (btn) btn.disabled = true;
     try {
+      if (f.id === "verification-form") {
+        const file = f.elements.evidence.files[0];
+        if (!file) throw Error("Добавьте фото студенческого билета");
+        btn.textContent = "Отправляем фото…";
+        try {
+          S = await submitVerification(b.firstName, b.lastName, b.room, file);
+        } finally {
+          btn.textContent = "Отправить на проверку";
+        }
+        close();
+        render();
+        toast("Заявка отправлена");
+      }
+      if (f.id === "verification-review") {
+        const decision = e.submitter?.value;
+        if (
+          !decision ||
+          (decision === "blocked" &&
+            !window.confirm("Подтвердить блокировку профиля за обман?"))
+        )
+          return;
+        await decideVerification(f.dataset.ticket, decision);
+        S = await state();
+        await openVerificationQueue();
+        render();
+        toast("Решение сохранено");
+      }
       if (f.id === "profile-form") {
         await commit("profile", {
           ...b,
@@ -1101,6 +1581,7 @@ document.addEventListener("submit", (e) => {
         toast("Профиль сохранён");
       }
       if (f.id === "post-form") {
+        checkPublication({ ...b, kind: f.dataset.kind });
         const files = [...(f.elements.photos?.files || [])];
         if (files.length > 3)
           throw Error("Можно прикрепить до трёх фотографий");
@@ -1121,7 +1602,7 @@ document.addEventListener("submit", (e) => {
         sort = "new";
         render();
         detail(id);
-        toast("Публикация размещена");
+        toast(post(id)?.status === "pending-review" ? "Объявление отправлено на модерацию" : "Публикация размещена");
       }
       if (f.id === "message-form") {
         await commit("message", { chat: openChat, text: b.text });
@@ -1129,7 +1610,7 @@ document.addEventListener("submit", (e) => {
         document.querySelector("#message-form input")?.focus();
       }
       if (f.id === "deal-form") {
-        await commit(f.dataset.op, {
+        await applyDeal(f.dataset.op, {
           chat: f.dataset.chat,
           due: b.due ? new Date(b.due).getTime() : null,
           clean: b.clean === "on",
@@ -1137,9 +1618,6 @@ document.addEventListener("submit", (e) => {
           stars: +b.stars,
           text: b.text,
         });
-        close();
-        render();
-        toast("Сохранено");
       }
     } finally {
       if (btn) btn.disabled = false;
@@ -1158,6 +1636,8 @@ dialog.addEventListener("cancel", (e) => {
 });
 dialog.addEventListener("close", () => {
   if (dialog.open) return;
+  releaseVerificationImage();
+  pendingVerifications = [];
   dialogKey = "";
   afterProfile = null;
   syncBack();
@@ -1174,7 +1654,9 @@ dialog.addEventListener("click", (e) => {
       close();
   }
 });
-window.addEventListener("popstate", () => navigate(location.hash.slice(1)));
+window.addEventListener("popstate", () =>
+  navigate(location.hash.slice(1), false),
+);
 async function refresh() {
   if (document.hidden || busy || dialog.open || !S) return;
   try {
@@ -1189,11 +1671,14 @@ async function refresh() {
       return;
     S = latest;
     if (page === "chats") {
+      const selected = openChat;
       const draft = document.querySelector("#message-form input")?.value || "",
         focus = document.activeElement?.name === "text";
-      renderChats();
+      const activated = prev.chats.some((c) => c.id === selected && c.status === "talk") &&
+        latest.chats.some((c) => c.id === selected && c.status === "active");
+      renderChats(activated ? selected : "");
       const inp = document.querySelector("#message-form input");
-      if (inp) {
+      if (inp && openChat === selected) {
         inp.value = draft;
         if (focus) inp.focus();
       }
@@ -1209,7 +1694,8 @@ function showWelcome() {
 }
 try {
   S = await login();
-  page = pages[location.hash.slice(1)] ? location.hash.slice(1) : "catalog";
+  const requested = location.hash.slice(1);
+  page = Object.hasOwn(pages, requested) ? requested : homePage;
   render();
   showWelcome();
   setInterval(refresh, 5000);

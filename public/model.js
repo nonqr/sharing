@@ -1,12 +1,27 @@
+import { checkPublication } from "./moderation.js";
+
+const repairCategory = "Инструменты";
 export const categories = [
+  repairCategory,
   "Техника",
-  "Кухня",
-  "Учёба",
-  "Инструменты",
-  "Одежда",
-  "Спорт и отдых",
+  "Учёба и канцелярия",
+  "Кухня и продукты",
+  "Спорт и досуг",
+  "Одежда и обувь",
   "Прочее",
 ];
+const legacyCategories = new Map([
+  ["Инструменты и мелкий ремонт", repairCategory],
+  ["Техника и аксессуары", "Техника"],
+  ["Быт и комната", "Прочее"],
+  ["Учёба", "Учёба и канцелярия"],
+  ["Кухня", "Кухня и продукты"],
+  ["Спорт и отдых", "Спорт и досуг"],
+  ["Одежда", "Одежда и обувь"],
+]);
+function categoryName(value) {
+  return legacyCategories.get(value) ?? value;
+}
 export const formats = {
   rent: "Аренда",
   swap: "Обмен",
@@ -63,7 +78,9 @@ export function stats(s, id) {
     count((c, p) => c.guest === id && p.kind === "request") > 0,
     count(
       (c, p) =>
-        c.owner === id && p.type === "rent" && p.category === "Инструменты",
+        c.owner === id &&
+        p.type === "rent" &&
+        categoryName(p.category) === repairCategory,
     ) > 0,
     count((c, p) => p.type === "rent" && c.guest === id && c.timely) >= 10,
     rating >= 4.9 && done.length > 15,
@@ -92,6 +109,7 @@ export function demoData() {
   const names = ["Алиса", "Миша", "Даша", "Илья", "Настя", "Кирилл"];
   s.users = names.map((n, i) => ({
     ...person(n),
+    verified: true,
     building: (i % 2) + 2,
     floor: [4, 2, 5, 3, 1, 6][i],
   }));
@@ -212,24 +230,108 @@ function money(v, min = 0) {
   return v;
 }
 function notice(s, to, text, buttons) {
-  s.queue.push({ id: uid(), to, text, buttons, next: 0, tries: 0 });
+  const job = { id: uid(), to, text, buttons, next: 0, tries: 0 };
+  s.queue.push(job);
+  return job;
+}
+const day = 24 * 60 * 60 * 1000;
+export function canCompleteRequest(post) {
+  return post.kind === "request" && !post.withdrawn &&
+    (post.status === "free" || post.status === "expired");
+}
+
+export function clearPublicationExpiry(state, publication) {
+  if (!publication.expiryTicket) return;
+  state.queue = state.queue.filter((job) => job.publicationExpiry !== publication.expiryTicket);
+  delete publication.expiryTicket;
+}
+
+export function clearCatalogReviewNotice(state, postId) {
+  state.queue = state.queue.filter((job) => job.catalogReview !== postId);
+}
+
+function activateDeal(state, chat, publication, other) {
+  clearPublicationExpiry(state, publication);
+  chat.status = "active";
+  if (chat.views?.[other]) chat.views[other].hidden = false;
+  publication.status = "busy";
+}
+
+export function expirePublications(s, now = Date.now()) {
+  const legacyActivity = new Map();
+  for (const chat of s.chats) {
+    const latest = chat.messages.at(-1)?.at ?? chat.created;
+    legacyActivity.set(
+      chat.post,
+      Math.max(legacyActivity.get(chat.post) ?? 0, latest),
+    );
+  }
+  const blocked = new Set(
+    s.users.filter((user) => user.blocked).map((user) => user.id),
+  );
+  for (const publication of s.posts) {
+    if (publication.status !== "free" || blocked.has(publication.owner))
+      continue;
+    const deadline = publication.kind === "request" ? day : 14 * day;
+    const activity =
+      publication.activityAt ??
+      Math.max(publication.created, legacyActivity.get(publication.id) ?? 0);
+    if (now < activity + deadline) continue;
+    publication.status = "expired";
+    publication.expiryTicket = uid();
+    const message = notice(
+      s,
+      publication.owner,
+      "«" +
+        publication.title +
+        "» скрыто из ленты из-за неактивности. Всё ещё актуально?",
+    );
+    message.publicationExpiry = publication.expiryTicket;
+  }
 }
 export function present(s, id) {
   const viewer = s.users.find((u) => u.id === id);
+  const blocked = new Set(s.users.filter((u) => u.blocked).map((u) => u.id));
+  const chats = s.chats.filter((c) =>
+    [c.owner, c.guest].includes(id) && !c.views?.[id]?.hidden,
+  );
+  const referenced = new Set(chats.map((c) => c.post));
+  const hidden = (p) => p.moderatedAt || blocked.has(p.owner);
   return {
     me: id,
+    notificationsEnabled: viewer.notificationsEnabled !== false,
     tutorialPending: viewer.tutorialPending === true,
-    users: s.users.map(({ id, name, building, floor, avatar, badges }) => ({
-      id,
-      name,
-      building,
-      floor,
-      avatar: avatar ?? null,
-      badges,
-      ...stats(s, id),
-    })),
-    posts: s.posts,
-    chats: s.chats.filter((c) => [c.owner, c.guest].includes(id)),
+    users: s.users.map(
+      ({ id, name, building, floor, avatar, badges, verified }) => ({
+        id,
+        name,
+        building,
+        floor,
+        avatar: avatar ?? null,
+        verified: verified === true,
+        badges,
+        ...stats(s, id),
+      }),
+    ),
+    posts: s.posts
+      .filter((p) => p.owner === id || !["pending-review", "rejected-review"].includes(p.status))
+      .filter((p) => !hidden(p) || referenced.has(p.id))
+      .map(({ expiryTicket, ...publication }) => hidden(publication)
+        ? {
+            id: publication.id,
+            owner: publication.owner,
+            type: publication.type,
+            title: "Публикация недоступна",
+            status: "closed",
+            hidden: true,
+          }
+        : { ...publication, category: categoryName(publication.category) }),
+    chats: chats
+      .map(({ views, messages, ...chat }) => ({
+        ...chat,
+        otherBlocked: blocked.has(chat.owner === id ? chat.guest : chat.owner),
+        messages: messages.slice(views?.[id]?.cleared ?? 0),
+      })),
     reviews: s.reviews,
     favorites: viewer.favorites,
   };
@@ -237,6 +339,21 @@ export function present(s, id) {
 export function change(s, id, action, b, options = {}) {
   const me = s.users.find((u) => u.id === id);
   valid(me, "Пользователь не найден");
+  valid(!me.blocked, "Профиль заблокирован");
+  if (action === "notifications") {
+    valid(
+      typeof b.enabled === "boolean",
+      "Не удалось сохранить настройку уведомлений",
+    );
+    me.notificationsEnabled = b.enabled;
+    if (!b.enabled) {
+      s.queue = s.queue.filter(
+        (job) =>
+          job.catalogReview || (job.to !== id && (!me.telegram || job.telegram !== me.telegram)),
+      );
+    }
+    return;
+  }
   if (action === "profile") {
     valid(
       [2, 3].includes(b.building) &&
@@ -256,34 +373,70 @@ export function change(s, id, action, b, options = {}) {
   }
   const p = s.posts.find((p) => p.id === b.post);
   if (action === "favorite") {
-    valid(p, "Объявление не найдено");
+    valid(p && !["pending-review", "rejected-review"].includes(p.status), "Объявление не найдено");
     me.favorites = me.favorites.includes(p.id)
       ? me.favorites.filter((k) => k !== p.id)
       : [...me.favorites, p.id];
     return;
   }
   valid(me.building, "Сначала укажите корпус и этаж");
+  if (action === "renew-publication" || action === "withdraw-publication") {
+    const renew = action === "renew-publication";
+    const publication = b.ticket
+      ? s.posts.find((post) => post.expiryTicket === b.ticket)
+      : p;
+    valid(
+      publication &&
+        publication.owner === id &&
+        !publication.withdrawn &&
+        (renew || b.ticket
+          ? publication.status === "expired"
+          : ["free", "busy", "expired", "pending-review"].includes(publication.status)),
+      "Публикация недоступна или уже обработана",
+    );
+    clearPublicationExpiry(s, publication);
+    if (renew) {
+      publication.status = "free";
+      publication.activityAt = Date.now();
+    } else {
+      if (publication.status === "pending-review") clearCatalogReviewNotice(s, publication.id);
+      publication.withdrawn = true;
+      if (publication.status !== "busy") publication.status = "closed";
+    }
+    return;
+  }
+  if (action === "close-request") {
+    if (p?.owner === id && p.kind === "request" && p.fulfilled) return;
+    valid(p?.owner === id && canCompleteRequest(p), "Запрос уже закрыт или есть активная сделка");
+    clearPublicationExpiry(s, p);
+    p.status = "closed";
+    p.fulfilled = true;
+    return;
+  }
   if (action === "finish-tutorial") {
     me.tutorialPending = false;
     return;
   }
   if (action === "post") {
-    valid(
-      categories.includes(b.category) && ["item", "request"].includes(b.kind),
-      "Выберите категорию",
-    );
+    if (me.verified !== true)
+      throw Object.assign(Error("Для публикации пройдите верификацию в профиле"), { status: 403 });
+    valid(["item", "request"].includes(b.kind), "Укажите тип публикации");
+    const request = b.kind === "request";
+    const category = request ? "Прочее" : categoryName(b.category);
+    valid(categories.includes(category), "Выберите категорию");
     const post = {
       id: uid(),
       owner: id,
       title: str(b.title, 90),
-      description: str(b.description, 2500),
-      category: b.category,
+      description: request ? "" : str(b.description, 2500),
+      category,
       kind: b.kind,
       status: "free",
       created: Date.now(),
       photos: [],
       type: "help",
     };
+    if (request) post.price = money(b.price ?? 0);
     if (b.kind === "item") {
       valid(Object.hasOwn(formats, b.type), "Выберите формат сделки");
       valid(
@@ -306,16 +459,23 @@ export function change(s, id, action, b, options = {}) {
         post.unit = b.unit;
       }
     }
+    checkPublication(post);
+    if (!request && options.reviewCatalog) post.status = "pending-review";
     s.posts.unshift(post);
     return post.id;
   }
   if (action === "chat") {
     valid(
-      p && p.owner !== id && p.status !== "closed",
+      p &&
+        p.owner !== id &&
+        ["free", "busy"].includes(p.status) &&
+        (p.kind !== "request" || p.status === "free") &&
+        !p.withdrawn &&
+        !s.users.find((owner) => owner.id === p.owner).blocked,
       "Объявление недоступно",
     );
     let c = s.chats.find(
-      (c) => c.post === p.id && c.guest === id && c.status !== "closed",
+      (c) => c.post === p.id && c.guest === id && ["talk", "active"].includes(c.status),
     );
     if (!c) {
       c = {
@@ -329,6 +489,7 @@ export function change(s, id, action, b, options = {}) {
         created: Date.now(),
       };
       s.chats.unshift(c);
+      if (p.status === "free") p.activityAt = c.created;
       if (p.kind === "request") {
         c.messages.push({
           from: id,
@@ -338,21 +499,40 @@ export function change(s, id, action, b, options = {}) {
         notice(s, p.owner, "Есть отклик на запрос «" + p.title + "».");
       }
     }
+    if (c.views?.[id]) c.views[id].hidden = false;
     return c.id;
   }
   const c = s.chats.find(
     (c) => c.id === b.chat && [c.owner, c.guest].includes(id),
   );
   valid(c, "Чат недоступен");
+  if (action === "delete-chat") {
+    valid(c.status !== "active", "Сначала завершите активную сделку");
+    c.views ??= {};
+    c.views[id] = { hidden: true, cleared: c.messages.length };
+    return;
+  }
   const item = s.posts.find((p) => p.id === c.post);
   const other = c.owner === id ? c.guest : c.owner;
+  const confirmingRequest = action === "confirm" && c.status === "talk" && item.kind === "request";
+  if (action === "message" || action === "start" || confirmingRequest) {
+    valid(!c.views?.[id]?.hidden, "Сначала откройте чат снова");
+    valid(
+      !s.users.find((user) => user.id === other).blocked,
+      "Профиль соседа недоступен",
+    );
+  }
   if (action === "message") {
-    c.messages.push({ from: id, text: str(b.text, 2000), at: Date.now() });
+    const at = Date.now();
+    c.messages.push({ from: id, text: str(b.text, 2000), at });
+    if (c.views?.[other]) c.views[other].hidden = false;
+    if (c.status !== "closed" && item.status === "free") item.activityAt = at;
     return;
   }
   if (action === "start") {
     valid(
-      id === c.owner && c.status === "talk" && item.status === "free",
+      id === c.owner && c.status === "talk" && !item.withdrawn &&
+        (item.status === "free" || canCompleteRequest(item)),
       "Сделка уже начата или вещь занята",
     );
     if (item.type === "rent") {
@@ -366,8 +546,7 @@ export function change(s, id, action, b, options = {}) {
       c.deposit =
         stats(s, c.guest).karma >= 80 && b.waive === true ? 0 : item.deposit;
     }
-    c.status = "active";
-    item.status = "busy";
+    activateDeal(s, c, item, other);
     for (const to of [c.owner, c.guest])
       notice(
         s,
@@ -376,22 +555,32 @@ export function change(s, id, action, b, options = {}) {
           item.title +
           "» начата. Когда условия будут выполнены, подтвердите завершение.",
         true,
-      );
-    for (const n of s.queue.slice(-2)) n.chat = c.id;
+      ).chat = c.id;
     return;
   }
   if (action === "confirm") {
+    if (confirmingRequest) {
+      valid(canCompleteRequest(item), "Запрос уже закрыт или выполняется в другом чате");
+      activateDeal(s, c, item, other);
+    }
     valid(
       c.status === "active" || c.status === "closed",
       "Сделка ещё не началась",
     );
     if (c.status === "closed" || c.confirmed.includes(id)) return;
     c.confirmed.push(id);
+    if (item.kind === "request" && c.confirmed.length === 1)
+      notice(s, other, "Сосед подтвердил помощь по запросу «" + item.title + "». Подтвердите со своей стороны.", true).chat = c.id;
     if (item.type === "rent" && id === c.owner)
       c.timely = b.clean === true && Date.now() <= c.due;
     if (c.confirmed.length === 2) {
       c.status = "closed";
-      item.status = item.type === "rent" || item.temporary ? "free" : "closed";
+      if (item.kind === "request") item.fulfilled = true;
+      item.status =
+        !item.withdrawn && (item.type === "rent" || item.temporary)
+          ? "free"
+          : "closed";
+      if (item.status === "free") item.activityAt = Date.now();
       for (const to of [id, other])
         notice(
           s,
@@ -448,6 +637,6 @@ export function reminders(s, now = Date.now()) {
             "» осталось " +
             Math.ceil((c.due - now) / 60000) +
             " мин.",
-        );
+        ).chat = c.id;
     }
 }

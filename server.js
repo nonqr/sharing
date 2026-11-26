@@ -14,6 +14,8 @@ import {
 } from "./public/model.js";
 import { telegramAvatar, telegramUser } from "./auth.js";
 import { startBot } from "./bot.js";
+import { moderatePublications, readAdmin, removePublication, reviewCatalogPost } from "./admin.js";
+import { MAX_VERIFICATION_BODY, verificationStore } from "./verification.js";
 const root = path.dirname(fileURLToPath(import.meta.url)),
   web = path.join(root, "public");
 const token = process.env.BOT_TOKEN,
@@ -44,7 +46,7 @@ mkdirSync(dir, { recursive: true });
 const db = new DatabaseSync(
   path.join(dir, (production ? "community" : "preview") + ".sqlite"),
 );
-db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=4000;
+db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=4000; PRAGMA secure_delete=ON;
 CREATE TABLE IF NOT EXISTS community(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS media(id TEXT PRIMARY KEY, owner TEXT NOT NULL, content BLOB NOT NULL);
@@ -72,12 +74,38 @@ function mutate(fn) {
 function fail(status, msg) {
   throw Object.assign(Error(msg), { status });
 }
+const adminIds = new Set(
+  (process.env.ADMIN_TELEGRAM_IDS || "")
+    .split(",")
+    .map(Number)
+    .filter((id) => Number.isSafeInteger(id) && id > 0),
+);
+const verification = verificationStore(db, { adminIds, fail, mutate });
+if (production)
+  mutate((state) => {
+    state.queue = state.queue.filter((job) => !job.verificationTicket);
+    moderatePublications(state, fail);
+  });
+const supportName = (process.env.SUPPORT_TELEGRAM_USERNAME || "").trim();
+const supportUrl = /^[a-zA-Z0-9_]{5,32}$/.test(supportName)
+  ? "https://t.me/" + supportName
+  : null;
+function userState(state, user) {
+  return {
+    ...present(state, user.id),
+    verification: verification.profile(user),
+    supportUrl,
+  };
+}
 async function body(req, limit) {
   const chunks = [];
   let len = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     len += chunk.length;
-    if (len > limit) fail(413, "Слишком большой файл");
+    if (len > limit) {
+      req.resume();
+      fail(413, "Слишком большой файл");
+    }
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -149,7 +177,9 @@ const server = http.createServer(async (req, res) => {
           if (t) u.telegram = t.id;
           s.users.push(u);
         }
+        if (u.blocked) fail(403, "Профиль заблокирован");
         if (t) u.avatar = telegramAvatar(t.photo_url);
+        else u.verified = true;
         db.prepare("INSERT INTO sessions VALUES(?,?,?)").run(
           hash(key),
           u.id,
@@ -165,15 +195,90 @@ const server = http.createServer(async (req, res) => {
         .prepare("SELECT user FROM sessions WHERE hash=? AND expires>?")
         .get(hash(key), Date.now())?.user;
       if (!id) fail(401, "Откройте приложение заново");
+      const state = read();
+      const user = state.users.find((candidate) => candidate.id === id);
+      if (!user || user.blocked) fail(403, "Профиль заблокирован");
       if (route === "/api/state" && method === "GET")
-        return json(present(read(), id));
+        return json(userState(state, user));
+      if (route.startsWith("/api/admin/")) verification.requireReviewer(user);
+      if (method === "GET" && route.startsWith("/api/admin/")) {
+        const [, section, target] = route.match(
+          /^\/api\/admin\/(users|posts|chats|catalog-review)(?:\/([a-f0-9-]{36}))?$/,
+        ) || [];
+        const page = Number(url.searchParams.get("page") ?? 1);
+        if (!section || (target && section !== "chats")) fail(404, "Раздел не найден");
+        if (!Number.isSafeInteger(page) || page < 1) fail(400, "Страница недоступна");
+        return json(readAdmin(state, section, page, target, verification, fail));
+      }
+      if (route === "/api/verification/queue" && method === "GET")
+        return json(verification.list(user, state));
+      const catalogPhoto = route.match(/^\/api\/catalog-photo\/([a-f0-9-]{36})$/);
+      if (catalogPhoto && method === "GET") {
+        const photo = db.prepare("SELECT content, owner FROM media WHERE id=?").get(catalogPhoto[1]);
+        const canReview = verification.isReviewer(user);
+        const available = photo && (photo.owner === id || canReview) &&
+          state.posts.some((post) => post.owner === photo.owner && !post.moderatedAt &&
+            post.photos?.includes("/media/" + catalogPhoto[1]) &&
+            ["pending-review", "rejected-review"].includes(post.status));
+        if (!available) fail(404, "Нет фотографии");
+        res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "no-store" });
+        return res.end(Buffer.from(photo.content));
+      }
+      const evidence = route.match(
+        /^\/api\/verification\/photo\/([a-f0-9-]{36})$/,
+      );
+      if (evidence && method === "GET") {
+        const bytes = verification.photo(user, evidence[1]);
+        res.writeHead(200, {
+          "Content-Type": "image/jpeg",
+          "Cache-Control": "no-store",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        });
+        return res.end(bytes);
+      }
       if (method !== "POST") fail(405, "Метод недоступен");
       throttle(id + ":write", 90);
+      if (route === "/api/admin/catalog-review") {
+        const data = JSON.parse((await body(req, 4000)).toString());
+        if (typeof data?.id !== "string" || !/^[a-f0-9-]{36}$/.test(data.id) ||
+            !["approve", "reject"].includes(data.decision))
+          fail(400, "Проверьте решение и объявление");
+        mutate((current) => reviewCatalogPost(current, data.id, data.decision === "approve", fail));
+        return json({ ok: true });
+      }
+      if (route === "/api/admin/block" || route === "/api/admin/remove-post") {
+        const data = JSON.parse((await body(req, 4000)).toString());
+        if (typeof data?.id !== "string" || !/^[a-f0-9-]{36}$/.test(data.id))
+          fail(400, "Запись не найдена");
+        mutate((current) => {
+          if (route === "/api/admin/block") verification.blockResident(current, data.id);
+          else removePublication(current, data.id, fail);
+        });
+        return json({ ok: true });
+      }
+      if (route === "/api/verification/submit") {
+        throttle(id + ":verification", 5);
+        const submitted = verification.submit(
+          user,
+          JSON.parse((await body(req, MAX_VERIFICATION_BODY)).toString()),
+        );
+        return json(userState(read(), user), submitted ? 201 : 200);
+      }
+      if (route === "/api/verification/review") {
+        const data = JSON.parse((await body(req, 4000)).toString());
+        if (!/^[a-f0-9-]{36}$/.test(data?.ticket || ""))
+          fail(400, "Заявка недоступна");
+        verification.review(user, data.ticket, data.decision);
+        return json({ ok: true });
+      }
       if (route === "/api/photo") {
+        if (user.verified !== true) fail(403, "Для публикации пройдите верификацию в профиле");
         const bytes = await body(req, 800000);
         if (bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255)
           fail(400, "Ожидается изображение JPEG");
         const image = uid();
+        const owner = read().users.find((candidate) => candidate.id === id);
+        if (owner?.verified !== true || owner.blocked) fail(403, "Загрузка недоступна");
         db.prepare("INSERT INTO media VALUES(?,?,?)").run(image, id, bytes);
         return json({ url: "/media/" + image });
       }
@@ -182,12 +287,17 @@ const server = http.createServer(async (req, res) => {
         if (!/^[a-f0-9-]{36}$/.test(b.operation || ""))
           fail(400, "Нет идентификатора операции");
         const value = mutate((s) => {
+          if (s.users.find((candidate) => candidate.id === id)?.blocked)
+            fail(403, "Профиль заблокирован");
           const saved = db
             .prepare("SELECT result FROM operations WHERE actor=? AND id=?")
             .get(id, b.operation);
           if (saved) return JSON.parse(saved.result);
+          if (production && b.action === "post" && b.data?.kind === "item" && !adminIds.size)
+            fail(503, "Модерация каталога временно недоступна");
           const result =
             change(s, id, b.action, b.data, {
+              reviewCatalog: production,
               photoAllowed: (v) =>
                 typeof v === "string" &&
                 v.startsWith("/media/") &&
@@ -195,6 +305,13 @@ const server = http.createServer(async (req, res) => {
                   .prepare("SELECT id FROM media WHERE id=? AND owner=?")
                   .get(v.slice(7), id),
             }) ?? null;
+          if (production && b.action === "post" && b.data.kind === "item") {
+            for (const telegram of adminIds)
+              s.queue.push({
+                id: uid(), telegram, catalogReview: result, tries: 0, next: 0,
+                text: "Новое объявление ждёт проверки. Откройте «Мой профиль» → «Админ-панель» → «Модерация каталога».",
+              });
+          }
           db.prepare("INSERT INTO operations VALUES(?,?,?)").run(
             id,
             b.operation,
@@ -202,19 +319,25 @@ const server = http.createServer(async (req, res) => {
           );
           return result;
         });
-        return json({ value, state: present(read(), id) });
+        return json({ value, state: userState(read(), user) });
       }
       fail(404, "Не найдено");
     }
     if (method !== "GET" && method !== "HEAD") fail(405, "Метод недоступен");
     if (route.startsWith("/media/")) {
       const row = db
-        .prepare("SELECT content FROM media WHERE id=?")
+        .prepare("SELECT content, owner FROM media WHERE id=?")
         .get(route.slice(7));
       if (!row) fail(404, "Нет фотографии");
+      const state = read();
+      const references = state.posts.filter((post) => post.photos?.includes(route));
+      if (state.users.find((user) => user.id === row.owner)?.blocked ||
+          !references.some((post) => !post.moderatedAt &&
+            !["pending-review", "rejected-review"].includes(post.status)))
+        fail(404, "Нет фотографии");
       res.writeHead(200, {
         "Content-Type": "image/jpeg",
-        "Cache-Control": "private, max-age=86400",
+        "Cache-Control": "private, no-cache",
       });
       return res.end(Buffer.from(row.content));
     }

@@ -1,0 +1,339 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+test(
+  "Фото и имена доступны только администратору, решение закрывает заявку",
+  { timeout: 25000 },
+  async (t) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "kerch-review-"));
+    const token = "test-only";
+    const notices = path.join(dir, "notices.ndjson");
+    const mock = `
+      import {appendFileSync} from "node:fs";
+      const interval = globalThis.setInterval;
+      globalThis.setInterval = (fn, ms, ...args) => interval(fn, ms === 15000 ? 35 : ms, ...args);
+      globalThis.fetch = async (url, options) => {
+        if (url.endsWith("/sendMessage")) appendFileSync(${JSON.stringify(notices)}, options.body + "\\n");
+        await new Promise(resolve => setTimeout(resolve, 15));
+        return {json: async () => ({ok:true, result:[]})};
+      };`;
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "data:text/javascript," + encodeURIComponent(mock),
+        "server.js",
+      ],
+      {
+        cwd: fileURLToPath(new URL("../", import.meta.url)),
+        env: {
+          ...process.env,
+          BOT_TOKEN: token,
+          ADMIN_TELEGRAM_IDS: "100",
+          APP_URL: "https://example.test/kerch/",
+          HOST: "127.0.0.1",
+          PORT: "0",
+          DATA_DIR: dir,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const exit = once(child, "exit");
+    t.after(async () => {
+      if (child.exitCode === null) child.kill();
+      await exit;
+      await rm(dir, { recursive: true, force: true });
+    });
+    const origin = await Promise.race([
+      once(child.stdout, "data").then(
+        ([b]) => b.toString().match(/http:\/\/127\.0\.0\.1:\d+/)[0],
+      ),
+      exit.then(() => {
+        throw Error("Сервер остановился");
+      }),
+    ]);
+    const secret = createHmac("sha256", "WebAppData").update(token).digest();
+    async function request(route, user, data) {
+      const response = await fetch(origin + "/kerch/api/" + route, {
+        method: data === undefined ? "GET" : "POST",
+        headers: user ? { Authorization: "Bearer " + user.token } : {},
+        body: Buffer.isBuffer(data) ? data : data === undefined ? undefined : JSON.stringify(data),
+        signal: AbortSignal.timeout(5000),
+      });
+      const result =
+        response.headers.get("content-type") === "image/jpeg"
+          ? Buffer.from(await response.arrayBuffer())
+          : await response.json();
+      return {
+        status: response.status,
+        result,
+        cache: response.headers.get("cache-control"),
+      };
+    }
+    function login(id) {
+      const auth_date = String(Math.floor(Date.now() / 1000));
+      const user = JSON.stringify({ id, first_name: "Отображаемое имя" });
+      const hash = createHmac("sha256", secret)
+        .update("auth_date=" + auth_date + "\nuser=" + user)
+        .digest("hex");
+      return request("login", null, {
+        initData: new URLSearchParams({ auth_date, user, hash }).toString(),
+      });
+    }
+    function action(actor, action, data) {
+      return request("action", actor, { action, data, operation: crypto.randomUUID() });
+    }
+    const admin = (await login(100)).result;
+    const applicant = (await login(101)).result;
+    const other = (await login(102)).result;
+    const profile = { name: "Имя в каталоге", building: 2, floor: 3 };
+    const image = Buffer.from([255, 216, 255, 224, 0, 1, 255, 217]);
+    const application = {
+      firstName: "Виктория",
+      lastName: "Иванова",
+      room: "205А",
+      photo: image.toString("base64"),
+    };
+    assert.equal(
+      (await request("verification/submit", applicant, application)).status,
+      403,
+    );
+    for (const actor of [admin, applicant, other]) {
+      assert.equal(
+        (
+          await request("action", actor, {
+            action: "profile",
+            data: profile,
+            operation: crypto.randomUUID(),
+          })
+        ).status,
+        200,
+      );
+    }
+    const listing = {
+      title: "Настольный вентилятор",
+      description: "Могу отдать соседу",
+      type: "free",
+      kind: "item",
+      category: "Техника",
+      photos: [],
+    };
+    const need = { title: "Нужна настольная лампа", kind: "request" };
+    assert.equal((await action(applicant, "post", listing)).status, 403);
+    assert.equal((await action(applicant, "post", need)).status, 403);
+    assert.equal((await action(admin, "post", listing)).status, 403);
+    assert.equal((await request("admin/users", null)).status, 401);
+    assert.equal((await request("admin/users", applicant)).status, 403);
+    assert.equal(
+      (
+        await request("verification/submit", applicant, {
+          ...application,
+          room: "нет",
+        })
+      ).status,
+      400,
+    );
+    const oversized = await request("verification/submit", other, {
+      ...application,
+      photo: "A".repeat(1_630_000),
+    });
+    assert.equal(oversized.status, 413);
+    const applied = await request(
+      "verification/submit",
+      applicant,
+      application,
+    );
+    assert.equal(applied.status, 201);
+    assert.equal(applied.result.verification.status, "pending");
+    assert.equal(
+      (await request("verification/submit", applicant, application)).status,
+      200,
+    );
+    assert.equal((await request("verification/queue", applicant)).status, 403);
+    assert.equal((await request("verification/queue", other)).status, 403);
+    const listed = (await request("verification/queue", admin)).result[0];
+    assert.equal(listed.room, "205А");
+    const ticket = listed.ticket;
+    const photoPath = "verification/photo/" + ticket;
+    assert.equal((await request(photoPath, null)).status, 401);
+    assert.equal((await request(photoPath, applicant)).status, 403);
+    const evidence = await request(photoPath, admin);
+    assert.equal(evidence.cache, "no-store");
+    assert.deepEqual(evidence.result, image);
+    assert.equal(
+      (
+        await request("verification/review", applicant, {
+          ticket,
+          decision: "approved",
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await request("verification/review", admin, {
+          ticket,
+          decision: "rejected",
+        })
+      ).status,
+      200,
+    );
+    assert.equal((await request(photoPath, admin)).status, 404);
+    assert.equal(
+      (await request("verification/submit", applicant, application)).status,
+      201,
+    );
+    const ticket2 = (await request("verification/queue", admin)).result[0]
+      .ticket;
+    assert.notEqual(ticket, ticket2);
+    assert.equal(
+      (
+        await request("verification/review", admin, {
+          ticket,
+          decision: "approved",
+        })
+      ).status,
+      409,
+    );
+    assert.equal(
+      (
+        await request("verification/review", admin, {
+          ticket: ticket2,
+          decision: "approved",
+        })
+      ).status,
+      200,
+    );
+    const state = (await request("state", other)).result;
+    assert.equal(state.users.find((u) => u.id === applicant.me).verified, true);
+    assert.doesNotMatch(JSON.stringify(state), /Виктория|Иванова|205А/);
+    await action(admin, "notifications", { enabled: false });
+    const uploaded = await request("photo", applicant, image);
+    assert.equal(uploaded.status, 200);
+    const photoUrl = uploaded.result.url;
+    const published = await action(applicant, "post", { ...listing, photos: [photoUrl] });
+    assert.equal(published.status, 200);
+    const post = published.result.value;
+    assert.equal(published.result.state.posts.find((entry) => entry.id === post).status, "pending-review");
+    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === post), false);
+    assert.notEqual((await action(other, "chat", { post })).status, 200);
+    assert.equal((await request("admin/catalog-review", other)).status, 403);
+    assert.equal((await request("admin/catalog-review", other, { id: post, decision: "approve" })).status, 403);
+    assert.equal((await request("admin/catalog-review", admin)).result.items[0].id, post);
+    const photoRoute = "catalog-photo/" + photoUrl.slice(7);
+    assert.equal((await request(photoRoute, other)).status, 404);
+    assert.deepEqual((await request(photoRoute, admin)).result, image);
+    assert.deepEqual((await request(photoRoute, applicant)).result, image);
+    assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 404);
+    let sent = "";
+    for (let attempt = 0; attempt < 60 && !sent; attempt++) {
+      await delay(35);
+      sent = await readFile(notices, "utf8").catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        return "";
+      });
+    }
+    const notification = JSON.parse(sent.trim().split("\n")[0]);
+    assert.equal(notification.chat_id, 100);
+    assert.match(notification.text, /Модерация каталога/);
+    assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "approve" })).status, 200);
+    assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "reject" })).status, 409);
+    assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 200);
+    const rejected = (await action(applicant, "post", listing)).result.value;
+    assert.equal((await request("admin/catalog-review", admin, { id: rejected, decision: "reject" })).status, 200);
+    assert.equal((await request("state", applicant)).result.posts.find((entry) => entry.id === rejected).status, "rejected-review");
+    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === rejected), false);
+    assert.equal((await request("admin/catalog-review", admin)).result.total, 0);
+    assert.equal((await action(applicant, "post", { ...need, title: "6/л/9" })).status, 422);
+    const requestPost = await action(applicant, "post", need);
+    assert.equal(requestPost.status, 200);
+    assert.equal(requestPost.result.state.posts[0].status, "free");
+    const orders = await request("admin/posts", admin);
+    assert.equal(orders.cache, "no-store");
+    assert.deepEqual(orders.result.items.map((item) => item.kind), ["request", "item", "item"]);
+    const opened = await action(other, "chat", { post });
+    assert.equal(opened.status, 200);
+    const chat = opened.result.value;
+    await action(other, "message", { chat, text: "Привет, могу забрать вечером" });
+    await action(other, "delete-chat", { chat });
+    assert.equal((await request("state", other)).result.chats.length, 0);
+    assert.equal((await request("state", admin)).result.chats.length, 0);
+    assert.equal((await request("admin/chats/" + chat, other)).status, 403);
+    assert.equal((await request("admin/chats", admin)).result.items[0].id, chat);
+    const history = await request("admin/chats/" + chat, admin);
+    assert.equal(history.cache, "no-store");
+    assert.equal(history.result.items[0].text, "Привет, могу забрать вечером");
+    await action(other, "chat", { post });
+    await action(applicant, "start", { chat });
+    assert.equal((await request("admin/remove-post", other, { id: post })).status, 403);
+    assert.equal((await request("admin/remove-post", admin, { id: post })).status, 200);
+    const removed = (await request("state", other)).result.posts.find((item) => item.id === post);
+    assert.equal(removed.hidden, true);
+    assert.equal(removed.description, undefined);
+    assert.equal((await request("state", admin)).result.posts.some((item) => item.id === post), false);
+    assert.equal((await action(other, "confirm", { chat })).status, 200);
+    assert.equal((await action(applicant, "confirm", { chat })).status, 200);
+    const cancelledByBlock = (await action(other, "chat", { post: requestPost.result.value })).result.value;
+    await action(applicant, "start", { chat: cancelledByBlock });
+    assert.equal(
+      (await request("verification/submit", other, application)).status,
+      201,
+    );
+    const ticket3 = (await request("verification/queue", admin)).result[0]
+      .ticket;
+    assert.equal(
+      (
+        await request("verification/review", admin, {
+          ticket: ticket3,
+          decision: "blocked",
+        })
+      ).status,
+      200,
+    );
+    assert.equal((await request("state", other)).status, 401);
+    assert.equal((await login(102)).status, 403);
+    const applicantState = (await request("state", applicant)).result;
+    assert.equal(applicantState.chats.find((chat) => chat.id === cancelledByBlock).status, "cancelled");
+    assert.equal((await request("admin/block", admin, { id: applicant.me })).status, 200);
+    assert.equal((await request("state", applicant)).status, 401);
+    assert.equal((await login(101)).status, 403);
+    assert.equal((await request("admin/users", admin)).result.items.find((user) => user.id === applicant.me).blocked, true);
+    assert.equal((await request("state", admin)).result.posts.length, 0);
+    assert.equal(
+      (await request("verification/submit", admin, application)).status,
+      201,
+    );
+    const ownTicket = (await request("verification/queue", admin)).result[0]
+      .ticket;
+    assert.equal(
+      (await request("verification/photo/" + ownTicket, admin)).status,
+      200,
+    );
+    assert.equal(
+      (
+        await request("verification/review", admin, {
+          ticket: ownTicket,
+          decision: "blocked",
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await request("verification/review", admin, {
+          ticket: ownTicket,
+          decision: "approved",
+        })
+      ).status,
+      200,
+    );
+  },
+);
