@@ -1,4 +1,4 @@
-import { categories, formats, badgeNames, badgeRules, canCompleteRequest, checkPublicationAvailability } from "./model.js";
+import { categories, formats, badgeNames, badgeRules, canCompleteRequest, checkPublicationAvailability, isPublicPublication, publicationQuota, reportReasons } from "./model.js";
 import { icon } from "./icons.js";
 import { checkPublication } from "./moderation.js";
 import {
@@ -15,6 +15,8 @@ import {
   adminAction,
   decideCatalogPost,
   catalogPhoto,
+  submitPublicationReport,
+  decidePublicationReport,
 } from "./client.js";
 const app = document.querySelector("#app"),
   dialog = document.querySelector("#dialog"),
@@ -39,6 +41,7 @@ let S,
   afterProfile,
   verificationObjectUrl,
   pendingVerifications = [];
+let linkedPost = new URLSearchParams(location.search).get("post");
 const pages = {
   catalog: ["Каталог", "catalog"],
   board: ["Стол заказов", "board"],
@@ -188,7 +191,7 @@ function brand() {
   );
 }
 function render() {
-  const showGeo = ["catalog", "favorites"].includes(page);
+  const showGeo = page === "favorites";
   const createLabel = page === "board" ? "Создать запрос" : "Разместить объявление";
   app.innerHTML =
     "<aside>" +
@@ -257,29 +260,13 @@ function catalogTools() {
     '" aria-label="Поиск по названию и описанию"></div>' +
     '<button class="secondary catalog-favorites" data-page="favorites">' +
     icon("heart", 18) +
-    'Избранное</button></div><div class="categories">' +
-    [
-      ["", "Все категории", "catalog"],
-      ...categories.map((c, i) => [c, c, catIcons[i]]),
-    ]
-      .map(
-        ([key, name, ico], i) =>
-          '<button aria-pressed="' +
-          (key === category) +
-          '" class="cat c' +
-          i +
-          " " +
-          (key === category ? "chosen" : "") +
-          '" data-category="' +
-          esc(key) +
-          '"><span class="cat-icon">' +
-          icon(ico, 24) +
-          '</span><span class="cat-label">' +
-          esc(name) +
-          "</span></button>",
-      )
-      .join("") +
-    "</div>"
+    'Избранное</button></div><details class="catalog-filter-panel"><summary>Фильтры ' +
+    `<span id="filter-count">${[building, category, type].filter(Boolean).length || ""}</span></summary>` +
+    '<div class="catalog-filter-fields">' +
+    field("Корпус", '<select id="building">' + options([["", "Оба корпуса"], [2, "Корпус 2"], [3, "Корпус 3"]], building) + "</select>") +
+    field("Категория", '<select id="catalog-category">' + options([["", "Все категории"], ...categories.map((c) => [c, c])], category) + "</select>") +
+    field("Формат", '<select id="catalog-type">' + options([["", "Все форматы"], ...Object.entries(formats)], type) + "</select>") +
+    "</div></details>"
   );
 }
 function time(at) {
@@ -404,35 +391,8 @@ function feed() {
       "sort",
     )) +
     "</div>";
-  const filters =
-    page === "catalog"
-      ? '<div class="filters">' +
-        [
-          ["", "Все"],
-          ["free", "Даром"],
-          ["swap", "Обмен"],
-          ["rent", "Аренда"],
-          ["sale", "Продажа"],
-        ]
-          .map(
-            ([k, v]) =>
-              '<button data-type="' +
-              k +
-              '" aria-pressed="' +
-              (k === type) +
-              '" class="' +
-              (k === type ? "chosen" : "") +
-              '">' +
-              (k ? icon(k, 15) : "") +
-              v +
-              "</button>",
-          )
-          .join("") +
-        "</div>"
-      : "";
   target.innerHTML =
     head +
-    filters +
     (rows.length
       ? page === "board"
         ? '<div class="requests">' +
@@ -560,6 +520,17 @@ function navigate(next, push = true) {
   render();
   window.scrollTo(0, 0);
 }
+function showLinkedPublication() {
+  if (!linkedPost || dialog.open || !me().building || S.tutorialPending) return;
+  const wanted = post(linkedPost);
+  linkedPost = null;
+  if (!isPublicPublication(wanted)) {
+    toast("Публикация недоступна");
+    return;
+  }
+  navigate(wanted.kind === "request" ? "board" : "catalog");
+  detail(wanted.id);
+}
 function detail(id) {
   const p = post(id);
   if (!p || p.hidden) return;
@@ -640,6 +611,10 @@ function detail(id) {
           '<button class="secondary" data-withdraw-publication="' +
           p.id +
           '">Снять с публикации</button></div>'
+        : "") +
+      (isPublicPublication(p) && S.botUsername
+        ? `<div class="publication-actions"><button class="textbtn" data-share-publication="${esc(p.id)}">Скопировать ссылку</button>
+          ${p.owner !== S.me ? `<button class="textbtn danger" data-report-post="${esc(p.id)}">Пожаловаться</button>` : ""}</div>`
         : "") +
       "</div>",
     "detail",
@@ -738,10 +713,25 @@ function formPost() {
     );
     return;
   }
+  const kind = request ? "request" : "item";
+  const title = request ? "Новый запрос" : "Новое объявление";
+  const { remaining, limit } = publicationQuota(S.posts, S.me, kind);
+  if (!remaining) {
+    modal(
+      title,
+      (request
+        ? "<p>Лимит в 3 запроса достигнут. Закройте или снимите один из них, чтобы добавить новый.</p>"
+        : "<p>Лимит в 5 объявлений достигнут. Снимите одно из них, чтобы добавить новое.</p>") +
+        '<button class="primary" data-do="my-publications">К моим публикациям</button>',
+      "publication-limit",
+    );
+    return;
+  }
   modal(
-    request ? "Новый запрос" : "Новое объявление",
+    title,
+    `<p class="publication-quota">Свободно ${remaining} из ${limit} мест.</p>` +
     '<form id="post-form" data-kind="' +
-      (request ? "request" : "item") +
+      kind +
       '">' +
       field(
         request ? "Что нужно?" : "Название вещи",
@@ -875,7 +865,7 @@ function verificationForm() {
 }
 const adminSections = {
   "catalog-review": "Модерация каталога",
-  users: "Участники", posts: "Объявления и запросы", chats: "Чаты",
+  reports: "Жалобы", users: "Участники", posts: "Объявления и запросы", chats: "Чаты",
 };
 const adminBack = '<button class="textbtn" data-do="admin">К разделам</button>';
 
@@ -893,6 +883,13 @@ function openAdmin() {
 }
 
 function adminRow(section, item) {
+  if (section === "reports") {
+    return `<details class="admin-row"><summary><b>${esc(item.title)}</b><small>${esc(item.reason)}</small></summary>
+      <div class="admin-post"><small>Автор публикации — ${esc(item.author)}. Жалоба от ${esc(item.reporter)}.</small>
+      ${item.description ? `<p class="wrap">${esc(item.description)}</p>` : ""}
+      <div class="publication-actions"><button class="secondary" data-admin-report="${esc(item.id)}" data-report-decision="dismiss">Отклонить жалобу</button>
+      ${item.canRemove ? `<button class="secondary danger" data-admin-report="${esc(item.id)}" data-report-decision="remove">Снять публикацию</button>` : ""}</div></div></details>`;
+  }
   if (section === "users") {
     const statuses = { unverified: "Без верификации", pending: "На проверке", approved: "Верифицирован", rejected: "Заявка отклонена" };
     const location = item.building ? `Корпус ${item.building} · этаж ${item.floor}` : "Без регистрации";
@@ -1051,7 +1048,9 @@ function profileContent(m, own) {
     m.karma +
     ' / 100</b></div><progress max="100" value="' +
     m.karma +
-    '"></progress></section><section class="sheet"><h3>Достижения</h3>' +
+    '"></progress></section>' +
+    (own ? myPublications() : "") +
+    '<section class="sheet"><h3>Достижения</h3>' +
     badgeNames
       .map((b, i) => {
         const earned = m.badges.includes(b);
@@ -1089,7 +1088,6 @@ function profileContent(m, own) {
           .join("")
       : "<p>Отзывы появятся после первых сделок.</p>") +
     "</section></div>" +
-    (own ? myPublications() : "") +
     (own && demo
       ? '<section class="sheet demo"><h3>Демонстрационный режим</h3>' +
         field(
@@ -1128,7 +1126,7 @@ function chatPanel(c, activated) {
     reviewed = S.reviews.some((r) => r.chat === c.id && r.from === S.me);
   let actions = "";
   const confirmLabel = p.kind === "request"
-    ? c.owner === S.me ? "Помощь получена" : "Подтвердить помощь"
+    ? c.owner === S.me ? "Подтвердить получение помощи" : "Подтвердить, что помощь оказана"
     : "Завершить сделку";
   const confirmButton = `<button class="secondary" data-confirm="${c.id}">${confirmLabel}</button>`;
   if (c.status === "talk" && canCompleteRequest(p) && !c.otherBlocked)
@@ -1325,16 +1323,6 @@ document.addEventListener("click", (e) => {
     navigate(d.page);
     return;
   }
-  if ("category" in d) {
-    category = d.category;
-    render();
-    return;
-  }
-  if ("type" in d) {
-    type = d.type;
-    feed();
-    return;
-  }
   if (d.do === "close") {
     close();
     return;
@@ -1351,12 +1339,22 @@ document.addEventListener("click", (e) => {
       if (next) {
         render();
         next();
-      } else navigate(homePage);
+      } else {
+        navigate(homePage);
+        showLinkedPublication();
+      }
     });
     return;
   }
   if (d.do === "create") {
     withProfile(formPost);
+    return;
+  }
+  if (d.do === "my-publications") {
+    navigate("profile");
+    const heading = document.querySelector("#my-publications h3");
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView({ block: "start" });
     return;
   }
   if (d.do === "edit") {
@@ -1384,6 +1382,17 @@ document.addEventListener("click", (e) => {
       render();
       if (dialog.open) await showAdminList("catalog-review", Number(dialog.dataset.adminIndex || 1));
       toast(approve ? "Объявление опубликовано" : "Объявление отклонено");
+    });
+    return;
+  }
+  if (d.adminReport) {
+    guarded(async () => {
+      if (d.reportDecision === "remove" && !window.confirm("Снять публикацию по жалобе?")) return;
+      await decidePublicationReport(d.adminReport, d.reportDecision);
+      S = await state();
+      render();
+      await showAdminList("reports");
+      toast("Жалоба рассмотрена");
     });
     return;
   }
@@ -1440,6 +1449,27 @@ document.addEventListener("click", (e) => {
   }
   if (d.post) {
     detail(d.post);
+    return;
+  }
+  if (d.sharePublication) {
+    const url = "https://t.me/" + S.botUsername + "?start=post_" + d.sharePublication;
+    guarded(async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast("Ссылка скопирована");
+      } catch {
+        modal("Ссылка на публикацию", field("Скопируйте ссылку",
+          `<input type="text" readonly value="${esc(url)}">`), "share-publication");
+        dialog.querySelector("input").select();
+      }
+    });
+    return;
+  }
+  if (d.reportPost) {
+    modal("Пожаловаться на публикацию", `<form id="report-form" data-post="${esc(d.reportPost)}">
+      ${field("Причина", '<select name="reason" required><option value="">Выберите причину</option>' +
+        options(Object.entries(reportReasons), "") + "</select>")}
+      <button class="primary wide">Отправить жалобу</button></form>`, "report-publication");
     return;
   }
   if (d.user) {
@@ -1510,8 +1540,12 @@ document.addEventListener("change", (e) => {
     });
     return;
   }
-  if (t.id === "building") {
-    building = t.value;
+  if (["building", "catalog-category", "catalog-type"].includes(t.id)) {
+    if (t.id === "building") building = t.value;
+    if (t.id === "catalog-category") category = t.value;
+    if (t.id === "catalog-type") type = t.value;
+    const filterCount = document.querySelector("#filter-count");
+    if (filterCount) filterCount.textContent = [building, category, type].filter(Boolean).length || "";
     feed();
   }
   if (t.id === "sort") {
@@ -1538,6 +1572,11 @@ document.addEventListener("submit", (e) => {
       e.submitter || f.querySelector("button[type=submit],button:last-child");
     if (btn) btn.disabled = true;
     try {
+      if (f.id === "report-form") {
+        await submitPublicationReport(f.dataset.post, b.reason);
+        close();
+        toast("Жалоба отправлена");
+      }
       if (f.id === "verification-form") {
         const file = f.elements.evidence.files[0];
         if (!file) throw Error("Добавьте фото студенческого билета");
@@ -1702,6 +1741,7 @@ try {
   page = Object.hasOwn(pages, requested) ? requested : homePage;
   render();
   showWelcome();
+  showLinkedPublication();
   setInterval(refresh, 5000);
 } catch (e) {
   app.innerHTML =

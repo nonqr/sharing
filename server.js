@@ -14,7 +14,7 @@ import {
 } from "./public/model.js";
 import { telegramAvatar, telegramUser } from "./auth.js";
 import { startBot } from "./bot.js";
-import { moderatePublications, readAdmin, recordRejectedRequest, removePublication, reviewCatalogPost } from "./admin.js";
+import { moderatePublications, readAdmin, recordRejectedRequest, removePublication, reportPublication, resolvePublicationReport, reviewCatalogPost } from "./admin.js";
 import { MAX_VERIFICATION_BODY, verificationStore } from "./verification.js";
 const root = path.dirname(fileURLToPath(import.meta.url)),
   web = path.join(root, "public");
@@ -92,11 +92,13 @@ const supportName = (process.env.SUPPORT_TELEGRAM_USERNAME || "").trim();
 const supportUrl = /^[a-zA-Z0-9_]{5,32}$/.test(supportName)
   ? "https://t.me/" + supportName
   : null;
+const botUsername = process.env.BOT_USERNAME || "kerch_share_bot";
 function userState(state, user) {
   return {
     ...present(state, user.id),
     verification: verification.profile(user),
     supportUrl,
+    botUsername: production && /^[a-zA-Z0-9_]{5,32}$/.test(botUsername) ? botUsername : null,
   };
 }
 async function body(req, limit) {
@@ -209,7 +211,7 @@ const server = http.createServer(async (req, res) => {
       if (route.startsWith("/api/admin/")) verification.requireReviewer(user);
       if (method === "GET" && route.startsWith("/api/admin/")) {
         const [, section, target] = route.match(
-          /^\/api\/admin\/(users|posts|chats|catalog-review)(?:\/([a-f0-9-]{36}))?$/,
+          /^\/api\/admin\/(users|posts|chats|catalog-review|reports)(?:\/([a-f0-9-]{36}))?$/,
         ) || [];
         const page = Number(url.searchParams.get("page") ?? 1);
         if (!section || (target && section !== "chats")) fail(404, "Раздел не найден");
@@ -244,6 +246,17 @@ const server = http.createServer(async (req, res) => {
       }
       if (method !== "POST") fail(405, "Метод недоступен");
       throttle(id + ":write", 90);
+      if (route === "/api/publication-report") {
+        const data = JSON.parse((await body(req, 4000)).toString());
+        mutate((current) => reportPublication(current, id, data, adminIds, fail));
+        return json({ ok: true });
+      }
+      if (route === "/api/admin/report") {
+        const data = JSON.parse((await body(req, 4000)).toString());
+        if (!["remove", "dismiss"].includes(data?.decision)) fail(400, "Выберите решение");
+        mutate((current) => resolvePublicationReport(current, data.id, data.decision === "remove", id, fail));
+        return json({ ok: true });
+      }
       if (route === "/api/admin/catalog-review") {
         const data = JSON.parse((await body(req, 4000)).toString());
         if (typeof data?.id !== "string" || !/^[a-f0-9-]{36}$/.test(data.id) ||

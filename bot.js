@@ -25,12 +25,19 @@ export function startBot({ token, url, db, read, mutate, adminIds }) {
     if (
       msg?.chat.type === "private" &&
       /^\/start(?:@\w+)?(?: |$)/.test(msg.text || "")
-    )
+    ) {
+      const post = msg.text.match(/^\/start(?:@\w+)?\s+post_([a-f0-9-]{36})\s*$/)?.[1];
+      const target = new URL(url);
+      if (post) target.searchParams.set("post", post);
       await call("sendMessage", {
         chat_id: msg.chat.id,
-        text: "Добро пожаловать в Керчь.Шеринг! Выберите свой корпус и найдите нужную вещь у соседей.",
-        reply_markup: { inline_keyboard: [[open]] },
+        text: post ? "Откройте публикацию в Керчь.Шеринг." :
+          "Добро пожаловать в Керчь.Шеринг! Выберите свой корпус и найдите нужную вещь у соседей.",
+        reply_markup: { inline_keyboard: [[post
+          ? { text: "Открыть публикацию", web_app: { url: target.href } }
+          : open]] },
       });
+    }
     const q = u.callback_query;
     if (!q) return;
     let text = "Сделка недоступна";
