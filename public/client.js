@@ -197,6 +197,8 @@ export const verificationQueue = () => request("verification/queue");
 export const adminList = (section, page, chat = "") =>
   request(`admin/${section}${chat ? "/" + encodeURIComponent(chat) : ""}?page=${page}`);
 export const adminAction = (action, id) => request("admin/" + action, { id });
+export const submitPublicationReport = (post, reason) => request("publication-report", { post, reason });
+export const decidePublicationReport = (id, decision) => request("admin/report", { id, decision });
 export const decideCatalogPost = (id, decision) =>
   request("admin/catalog-review", { id, decision });
 export const decideVerification = (ticket, decision) =>

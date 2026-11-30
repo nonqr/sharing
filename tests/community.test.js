@@ -9,6 +9,7 @@ import {
   stats,
   badgeNames,
   expirePublications,
+  publicationQuota,
 } from "../public/model.js";
 import { telegramAvatar, telegramUser } from "../auth.js";
 import { moderatePublications, recordRejectedRequest, reviewCatalogPost } from "../admin.js";
@@ -111,8 +112,10 @@ test("Дубли и лимиты проверяются отдельно для 
   assert.ok(change(s, neighbor, "post", { ...item, title: "Настольная лампа" }));
   for (const title of ["Фен", "Утюг", "Стул", "Линейка"])
     change(s, owner, "post", { ...item, title }, { reviewCatalog: true });
+  assert.deepEqual(publicationQuota(s.posts, owner, "item"), { limit: 5, remaining: 0 });
   assert.throws(() => change(s, owner, "post", item), { status: 409, message: /5 объявлений/ });
   reviewCatalogPost(s, first, false, assert.fail);
+  assert.deepEqual(publicationQuota(s.posts, owner, "item"), { limit: 5, remaining: 1 });
   assert.ok(change(s, owner, "post", { ...item, title: "Настольная лампа" }));
 
   const request = { kind: "request", title: "Настольная лампа" };
@@ -122,8 +125,10 @@ test("Дубли и лимиты проверяются отдельно для 
   assert.throws(() => change(s, owner, "post", request), { status: 409, message: /запрос с таким названием/ });
   change(s, owner, "post", { ...request, title: "Книга" });
   change(s, owner, "post", { ...request, title: "Калькулятор" });
+  assert.deepEqual(publicationQuota(s.posts, owner, "request"), { limit: 3, remaining: 0 });
   assert.throws(() => change(s, owner, "post", { ...request, title: "Ластик" }), { status: 409, message: /3 запроса/ });
   change(s, owner, "close-request", { post: expiring });
+  assert.deepEqual(publicationQuota(s.posts, owner, "request"), { limit: 3, remaining: 1 });
   assert.ok(change(s, owner, "post", request));
 });
 

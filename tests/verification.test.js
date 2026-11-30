@@ -16,13 +16,21 @@ test(
     const dir = await mkdtemp(path.join(tmpdir(), "kerch-review-"));
     const token = "test-only";
     const notices = path.join(dir, "notices.ndjson");
+    const linkedPost = "ac487ffd-096c-421b-9a26-94da33fca9bb";
     const mock = `
       import {appendFileSync} from "node:fs";
+      let linked = false;
       const interval = globalThis.setInterval;
       globalThis.setInterval = (fn, ms, ...args) => interval(fn, ms === 15000 ? 35 : ms, ...args);
       globalThis.fetch = async (url, options) => {
         if (url.endsWith("/sendMessage")) appendFileSync(${JSON.stringify(notices)}, options.body + "\\n");
         await new Promise(resolve => setTimeout(resolve, 15));
+        if (url.endsWith("/getUpdates") && !linked) {
+          linked = true;
+          return {json: async () => ({ok:true, result:[{
+            update_id: 1, message: {chat: {id: 102, type: "private"}, text: "/start post_${linkedPost}"}
+          }]})};
+        }
         return {json: async () => ({ok:true, result:[]})};
       };`;
     const child = spawn(
@@ -237,19 +245,40 @@ test(
     assert.deepEqual((await request(photoRoute, applicant)).result, image);
     assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 404);
     let sent = "";
-    for (let attempt = 0; attempt < 60 && !sent; attempt++) {
+    for (let attempt = 0; attempt < 60 && !sent.includes("Модерация каталога"); attempt++) {
       await delay(35);
       sent = await readFile(notices, "utf8").catch((error) => {
         if (error.code !== "ENOENT") throw error;
         return "";
       });
     }
-    const notification = JSON.parse(sent.trim().split("\n")[0]);
+    const delivered = sent.trim().split("\n").map((line) => JSON.parse(line));
+    const shared = delivered.find((notice) => notice.chat_id === 102 && notice.text.startsWith("Откройте публикацию"));
+    assert.equal(shared.reply_markup.inline_keyboard[0][0].web_app.url, "https://example.test/kerch/?post=" + linkedPost);
+    const notification = delivered.find((notice) => notice.text.includes("Модерация каталога"));
     assert.equal(notification.chat_id, 100);
     assert.match(notification.text, /Модерация каталога/);
     assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "approve" })).status, 200);
     assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "reject" })).status, 409);
     assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 200);
+    assert.equal((await request("publication-report", other, { post, reason: "fraud" })).status, 200);
+    assert.equal((await request("publication-report", other, { post, reason: "fraud" })).status, 200);
+    assert.equal((await request("publication-report", applicant, { post, reason: "spam" })).status, 404);
+    assert.equal((await request("admin/reports", other)).status, 403);
+    const reportList = (await request("admin/reports", admin)).result;
+    assert.equal(reportList.total, 1);
+    assert.equal(reportList.items[0].reason, "Возможный обман");
+    let reportMessages = [];
+    for (let attempt = 0; attempt < 60 && !reportMessages.length; attempt++) {
+      await delay(35);
+      reportMessages = (await readFile(notices, "utf8")).trim().split("\n")
+        .map(JSON.parse).filter((entry) => entry.text.startsWith("Новая жалоба"));
+    }
+    assert.equal(reportMessages.length, 1);
+    assert.equal(reportMessages[0].chat_id, 100);
+    const decision = { id: reportList.items[0].id, decision: "dismiss" };
+    assert.equal((await request("admin/report", admin, decision)).status, 200);
+    assert.equal((await request("admin/reports", admin)).result.total, 0);
     const rejected = (await action(applicant, "post", { ...listing, title: "Другая вещь" })).result.value;
     assert.equal((await request("admin/catalog-review", admin, { id: rejected, decision: "reject" })).status, 200);
     assert.equal((await request("state", applicant)).result.posts.find((entry) => entry.id === rejected).status, "rejected-review");

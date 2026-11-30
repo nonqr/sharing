@@ -1,4 +1,4 @@
-import { clearCatalogReviewNotice, clearPublicationExpiry, uid } from "./public/model.js";
+import { clearCatalogReviewNotice, clearPublicationExpiry, isPublicPublication, reportReasons, uid } from "./public/model.js";
 import { publicationIssue } from "./public/moderation.js";
 
 const pageSize = 40;
@@ -16,6 +16,18 @@ function paginate(items, page, summarize) {
 export function readAdmin(state, section, page, id, verification, fail) {
   const users = new Map(state.users.map((user) => [user.id, user]));
   const name = (id) => users.get(id)?.name ?? "Участник";
+  if (section === "reports") {
+    const posts = new Map(state.posts.map((post) => [post.id, post]));
+    return paginate(state.reports?.filter((report) => !report.resolved) ?? [], page, (report) => {
+      const post = posts.get(report.post);
+      return {
+        id: report.id, title: post?.title ?? "Публикация недоступна", kind: post?.kind,
+        reason: reportReasons[report.reason], reporter: name(report.reporter),
+        author: name(post?.owner), description: post?.description, at: report.at,
+        canRemove: Boolean(post && !post.moderatedAt),
+      };
+    });
+  }
   if (section === "users")
     return paginate(state.users, page, (user) => ({
       id: user.id,
@@ -71,6 +83,34 @@ export function removePublication(state, id, fail) {
   if (post.status !== "busy") post.status = "closed";
   for (const user of state.users)
     user.favorites = user.favorites.filter((favorite) => favorite !== id);
+}
+
+export function reportPublication(state, reporter, data, adminIds, fail) {
+  if (!adminIds.size) fail(503, "Модерация временно недоступна");
+  if (!Object.hasOwn(reportReasons, data?.reason)) fail(400, "Выберите причину жалобы");
+  const post = state.posts.find((entry) => entry.id === data.post);
+  if (!isPublicPublication(post) || post.owner === reporter ||
+      state.users.find((user) => user.id === post.owner)?.blocked)
+    fail(404, "Публикация недоступна");
+  const reports = state.reports ??= [];
+  if (reports.some((report) => report.post === post.id && report.reporter === reporter)) return;
+  const now = Date.now();
+  if (reports.filter((report) => report.reporter === reporter && now - report.at < 3600000).length >= 5)
+    fail(429, "Можно отправить до пяти жалоб за час");
+  const id = uid();
+  reports.unshift({ id, reporter, post: post.id, reason: data.reason, at: now });
+  for (const telegram of adminIds)
+    state.queue.push({
+      id: uid(), telegram, moderationAlert: true, tries: 0, next: 0,
+      text: `Новая жалоба ${post.kind === "request" ? "на запрос" : "на объявление"}. Причина — ${reportReasons[data.reason]}. Откройте «Мой профиль» → «Админ-панель» → «Жалобы».`,
+    });
+}
+
+export function resolvePublicationReport(state, id, remove, reviewer, fail) {
+  const report = state.reports?.find((entry) => entry.id === id);
+  if (!report || report.resolved) fail(409, "Жалоба уже рассмотрена");
+  if (remove) removePublication(state, report.post, fail);
+  report.resolved = { reviewer, at: Date.now(), remove };
 }
 
 export function reviewCatalogPost(state, id, approve, fail) {

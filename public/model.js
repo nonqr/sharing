@@ -45,6 +45,18 @@ export const badgeRules = [
   "Передать 10 вещей через обмен или продажу",
 ];
 export const uid = () => crypto.randomUUID();
+export const reportReasons = {
+  spam: "Спам или реклама",
+  fraud: "Возможный обман",
+  prohibited: "Нарушение правил",
+  other: "Другая причина",
+};
+
+export function isPublicPublication(post) {
+  return post && !post.hidden && !post.withdrawn && !post.moderatedAt &&
+    (post.status === "free" || (post.kind === "item" && post.status === "busy"));
+}
+
 export function blank() {
   return { users: [], posts: [], chats: [], reviews: [], queue: [] };
 }
@@ -229,11 +241,20 @@ function normalizedTitle(title) {
   return title.normalize("NFKC").toLowerCase().replace(/\p{Cf}/gu, "").trim().replace(/\s+/gu, " ");
 }
 
-export function checkPublicationAvailability(posts, owner, { kind, title }) {
-  const openPosts = posts.filter((post) =>
+function openPublications(posts, owner, kind) {
+  return posts.filter((post) =>
     post.owner === owner && post.kind === kind && !post.withdrawn &&
     !post.moderatedAt && openPublicationStatuses.includes(post.status),
   );
+}
+
+export function publicationQuota(posts, owner, kind) {
+  const limit = publicationLimits[kind];
+  return { limit, remaining: Math.max(0, limit - openPublications(posts, owner, kind).length) };
+}
+
+export function checkPublicationAvailability(posts, owner, { kind, title }) {
+  const openPosts = openPublications(posts, owner, kind);
   const key = normalizedTitle(title);
   const request = kind === "request";
   if (openPosts.some((post) => normalizedTitle(post.title) === key))
