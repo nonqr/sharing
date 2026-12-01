@@ -1,13 +1,49 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verificationStore } from "../verification.js";
+
+test("Открытые заявки мигрируют в зашифрованные, а неверный ключ отклоняется", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE verification(user TEXT PRIMARY KEY,ticket TEXT UNIQUE,status TEXT,
+      first_name TEXT,last_name TEXT,room TEXT,photo BLOB,submitted INTEGER)`);
+  const photo = Buffer.from([255, 216, 255, 224, 1, 255, 217]);
+  db.prepare("INSERT INTO verification VALUES(?,?,?,?,?,?,?,?)")
+    .run("resident", "ticket", "pending", "Виктория", "Иванова", "205А", photo, 1);
+  const reviewer = { telegram: 100 };
+  const state = { users: [] };
+  const encryptionKey = randomBytes(32).toString("base64url");
+  const config = { adminIds: new Set([100]), encryptionKey,
+    fail: (_, message) => { throw Error(message); },
+    mutate: (fn) => fn(state),
+  };
+  const store = verificationStore(db, config);
+  const stored = db.prepare("SELECT * FROM verification").get();
+  assert.equal(stored.first_name, null);
+  assert.equal(stored.last_name, null);
+  assert.equal(stored.room, null);
+  assert.equal(Buffer.from(stored.private_details).includes(Buffer.from("Виктория")), false);
+  assert.notDeepEqual(Buffer.from(stored.photo), photo);
+  assert.equal(store.list(reviewer, state)[0].room, "205А");
+  assert.deepEqual(store.photo(reviewer, "ticket"), photo);
+  assert.throws(() => verificationStore(db, { ...config, encryptionKey: randomBytes(32).toString("base64url") }),
+    /Ключ верификации не подходит/);
+  assert.deepEqual(verificationStore(db, config).photo(reviewer, "ticket"), photo);
+  store.review(reviewer, "ticket", "rejected");
+  const cleared = db.prepare("SELECT private_details, photo FROM verification").get();
+  assert.equal(cleared.private_details, null);
+  assert.equal(cleared.photo, null);
+});
 
 test(
   "Фото и имена доступны только администратору, решение закрывает заявку",
@@ -46,6 +82,7 @@ test(
           ...process.env,
           BOT_TOKEN: token,
           ADMIN_TELEGRAM_IDS: "100",
+          VERIFICATION_KEY: randomBytes(32).toString("base64url"),
           APP_URL: "https://example.test/kerch/",
           HOST: "127.0.0.1",
           PORT: "0",
