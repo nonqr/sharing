@@ -26,6 +26,8 @@ const homePage = "board";
 const mainPages = ["board", "catalog", "chats", "profile"];
 const publicationPageSize = 8;
 const catalogPhotoUrls = new Set();
+const pendingReadMarkers = new Set();
+const unreadBadge = '<span class="unread-badge" aria-hidden="true" hidden></span>';
 const adminRequests = new WeakSet();
 let adminConfirmation;
 let adminStateDirty = false;
@@ -183,8 +185,25 @@ function nav(k) {
     icon(pages[k][1]) +
     "<span>" +
     pages[k][0] +
-    "</span></button>"
+    "</span>" +
+    (k === "chats" ? unreadBadge : "") +
+    "</button>"
   );
+}
+function updateUnreadBadge(button, count, label) {
+  const badge = button.querySelector(".unread-badge");
+  badge.hidden = count === 0;
+  badge.textContent = count > 99 ? "99+" : String(count);
+  button.setAttribute("aria-label", count ? `${label}, непрочитанных сообщений ${count}` : label);
+}
+function updateUnreadBadges() {
+  const unreadByChat = new Map(S.chats.map((entry) => [entry.id, entry.unread ?? 0]));
+  const total = [...unreadByChat.values()].reduce((sum, unread) => sum + unread, 0);
+  for (const button of document.querySelectorAll('.navlink[data-page="chats"]'))
+    updateUnreadBadge(button, total, "Сообщения");
+  for (const button of document.querySelectorAll(".chat-item[data-chat]"))
+    updateUnreadBadge(button, unreadByChat.get(button.dataset.chat) ?? 0,
+      button.querySelector("b").textContent + ", " + button.querySelector("small").textContent);
 }
 function brand() {
   return (
@@ -251,6 +270,7 @@ function render() {
       '<img class="board-headphones" src="./images/headphones.webp" alt=""></div></section><section id="feed"></section>';
   if (["catalog", "favorites", "board"].includes(page)) feed();
   if (page === "chats") renderChats();
+  else updateUnreadBadges();
   if (page === "profile") target.innerHTML = profileContent(me(), true);
   syncBack();
 }
@@ -1283,9 +1303,9 @@ function renderChats(activated = "") {
               (v.id === c.id ? "selected" : "") +
               '" data-chat="' +
               v.id +
-              '"><b>' +
+              '"><span class="chat-item-heading"><b>' +
               esc(u(v.owner === S.me ? v.guest : v.owner).name) +
-              "</b><small>" +
+              "</b>" + unreadBadge + "</span><small>" +
               esc(post(v.post).title) +
               "</small></button>",
           )
@@ -1299,10 +1319,35 @@ function renderChats(activated = "") {
         ));
   const list = document.querySelector("#messages");
   if (list) list.scrollTop = list.scrollHeight;
+  updateUnreadBadges();
+  void markOpenChatRead();
+}
+async function markOpenChatRead() {
+  if (!S || page !== "chats" || document.hidden || dialog.open || !document.querySelector("#messages")) return;
+  const selected = chat(openChat);
+  if (!selected?.unread) return;
+  const actor = S.me;
+  const through = selected.messageCursor;
+  const pending = `${actor}:${selected.id}:${through}`;
+  if (pendingReadMarkers.has(pending)) return;
+  pendingReadMarkers.add(pending);
+  try {
+    await act("read-chat", { chat: selected.id, through });
+    const current = chat(selected.id);
+    if (S.me === actor && current?.messageCursor === through) {
+      current.unread = 0;
+      updateUnreadBadges();
+    }
+  } catch {
+    // Keep the badge until the server confirms the read marker.
+  } finally {
+    pendingReadMarkers.delete(pending);
+  }
 }
 async function commit(action, data) {
   const v = await act(action, data);
   S = v.state;
+  updateUnreadBadges();
   return v.value;
 }
 async function contact(id) {
@@ -1760,6 +1805,7 @@ dialog.addEventListener("close", () => {
     adminStateDirty = false;
     void refresh();
   }
+  void markOpenChatRead();
 });
 dialog.addEventListener("click", (e) => {
   if (e.target === dialog) {
@@ -1776,6 +1822,9 @@ dialog.addEventListener("click", (e) => {
 window.addEventListener("popstate", () =>
   navigate(location.hash.slice(1), false),
 );
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void refresh();
+});
 async function refresh() {
   if (document.hidden || busy || dialog.open || !S) return;
   try {
@@ -1784,10 +1833,13 @@ async function refresh() {
     if (
       busy ||
       dialog.open ||
-      S !== prev ||
-      JSON.stringify(prev) === JSON.stringify(latest)
+      S !== prev
     )
       return;
+    if (JSON.stringify(prev) === JSON.stringify(latest)) {
+      void markOpenChatRead();
+      return;
+    }
     S = latest;
     if (page === "chats") {
       const selected = openChat;
@@ -1801,7 +1853,10 @@ async function refresh() {
         inp.value = draft;
         if (focus) inp.focus();
       }
-    } else if (document.querySelector("#feed")) feed();
+    } else if (document.querySelector("#feed")) {
+      feed();
+      updateUnreadBadges();
+    }
     else render();
   } catch (e) {
     toast(e.message);
