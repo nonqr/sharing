@@ -1,5 +1,31 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+
 const MAX_PHOTO_BYTES = 1_200_000;
 export const MAX_VERIFICATION_BODY = 1_610_000;
+const cipherName = "aes-256-gcm";
+const nonceBytes = 12;
+const tagBytes = 16;
+const formatVersion = 1;
+
+function seal(key, ticket, field, plain) {
+  const nonce = randomBytes(nonceBytes);
+  const cipher = createCipheriv(cipherName, key, nonce, { authTagLength: tagBytes });
+  cipher.setAAD(Buffer.from(ticket + ":" + field));
+  const encoded = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([Buffer.from([formatVersion]), nonce, cipher.getAuthTag(), encoded]);
+}
+
+function unseal(key, ticket, field, stored) {
+  const data = Buffer.from(stored);
+  const header = 1 + nonceBytes + tagBytes;
+  if (data.length < header || data[0] !== formatVersion) throw Error("Не удалось прочитать данные заявки");
+  const cipher = createDecipheriv(cipherName, key, data.subarray(1, 1 + nonceBytes), {
+    authTagLength: tagBytes,
+  });
+  cipher.setAAD(Buffer.from(ticket + ":" + field));
+  cipher.setAuthTag(data.subarray(1 + nonceBytes, header));
+  return Buffer.concat([cipher.update(data.subarray(header)), cipher.final()]);
+}
 
 function verificationName(value, field, fail) {
   const name = typeof value === "string" ? value.trim().normalize("NFC") : "";
@@ -9,7 +35,10 @@ function verificationName(value, field, fail) {
   return name;
 }
 
-export function verificationStore(db, { adminIds, fail, mutate }) {
+export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = "" }) {
+  const key = Buffer.from(encryptionKey, "base64url");
+  if ((adminIds.size || encryptionKey) && (key.length !== 32 || key.toString("base64url") !== encryptionKey))
+    throw Error("Для верификации нужен 32-байтный VERIFICATION_KEY в формате base64url");
   db.exec(`CREATE TABLE IF NOT EXISTS verification (
     user TEXT PRIMARY KEY,
     ticket TEXT NOT NULL UNIQUE,
@@ -17,6 +46,7 @@ export function verificationStore(db, { adminIds, fail, mutate }) {
     first_name TEXT,
     last_name TEXT,
     room TEXT,
+    private_details BLOB,
     photo BLOB,
     submitted INTEGER NOT NULL
   )`);
@@ -29,31 +59,61 @@ export function verificationStore(db, { adminIds, fail, mutate }) {
   if (!columns.has("room")) {
     db.exec("ALTER TABLE verification ADD COLUMN room TEXT");
   }
+  if (!columns.has("private_details")) {
+    db.exec("ALTER TABLE verification ADD COLUMN private_details BLOB");
+  }
+  if (key.length) {
+    const fingerprint = createHash("sha256").update(key).digest("hex");
+    const legacy = db.prepare(
+      "SELECT ticket, first_name AS firstName, last_name AS lastName, room, photo FROM verification " +
+      "WHERE status='pending' AND private_details IS NULL",
+    );
+    const migrate = db.prepare(
+      "UPDATE verification SET private_details=?, photo=?, first_name=NULL, last_name=NULL, room=NULL WHERE ticket=?",
+    );
+    db.exec("BEGIN IMMEDIATE");
+    let migrated = false;
+    try {
+      const knownKey = db.prepare("SELECT value FROM meta WHERE key='verification_key'").get()?.value;
+      if (knownKey && knownKey !== fingerprint) throw Error("Ключ верификации не подходит к этой базе");
+      for (const { ticket, photo, ...details } of legacy.all()) {
+        migrate.run(seal(key, ticket, "details", JSON.stringify(details)),
+          seal(key, ticket, "photo", photo), ticket);
+        migrated = true;
+      }
+      db.prepare("INSERT OR IGNORE INTO meta VALUES('verification_key', ?)").run(fingerprint);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    if (migrated) db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
   const isReviewer = (user) => adminIds.has(user.telegram);
   function requireReviewer(user) {
     if (!isReviewer(user)) fail(403, "Эта страница доступна проверяющему");
   }
   const status = db.prepare("SELECT status FROM verification WHERE user = ?");
   const pending = db.prepare(
-    "SELECT ticket, user, first_name AS firstName, last_name AS lastName, room, submitted " +
+    "SELECT ticket, user, private_details AS privateDetails, submitted " +
       "FROM verification WHERE status = 'pending' ORDER BY submitted, ticket",
   );
   const photo = db.prepare(
     "SELECT photo FROM verification WHERE ticket = ? AND status = 'pending'",
   );
   const submit = db.prepare(
-    "INSERT INTO verification(user,ticket,status,first_name,last_name,room,photo,submitted) " +
-      "VALUES(?,?,'pending',?,?,?,?,?) ON CONFLICT(user) DO UPDATE SET " +
-      "ticket=excluded.ticket,status=excluded.status,first_name=excluded.first_name," +
-      "last_name=excluded.last_name,room=excluded.room,photo=excluded.photo,submitted=excluded.submitted " +
+    "INSERT INTO verification(user,ticket,status,private_details,photo,submitted) " +
+    "VALUES(?,?,'pending',?,?,?) ON CONFLICT(user) DO UPDATE SET " +
+      "ticket=excluded.ticket,status=excluded.status,first_name=NULL,last_name=NULL,room=NULL," +
+      "private_details=excluded.private_details,photo=excluded.photo,submitted=excluded.submitted " +
       "WHERE verification.status = 'rejected'",
   );
   const decide = db.prepare(
-    "UPDATE verification SET status=?, first_name=NULL, last_name=NULL, room=NULL, photo=NULL " +
+    "UPDATE verification SET status=?, first_name=NULL, last_name=NULL, room=NULL, private_details=NULL, photo=NULL " +
       "WHERE ticket=? AND status='pending' RETURNING user",
   );
   const clearApplication = db.prepare(
-    "UPDATE verification SET status='blocked', first_name=NULL, last_name=NULL, room=NULL, photo=NULL WHERE user=?",
+    "UPDATE verification SET status='blocked', first_name=NULL, last_name=NULL, room=NULL, private_details=NULL, photo=NULL WHERE user=?",
   );
   function blockResident(state, id) {
     const resident = state.users.find((candidate) => candidate.id === id);
@@ -126,13 +186,12 @@ export function verificationStore(db, { adminIds, fail, mutate }) {
         );
         if (!applicant || applicant.blocked) fail(403, "Профиль заблокирован");
         if (status.get(user.id)?.status === "pending") return false;
+        const ticket = crypto.randomUUID();
         const result = submit.run(
           user.id,
-          crypto.randomUUID(),
-          firstName,
-          lastName,
-          room,
-          image,
+          ticket,
+          seal(key, ticket, "details", JSON.stringify({ firstName, lastName, room })),
+          seal(key, ticket, "photo", image),
           Date.now(),
         );
         if (!result.changes) fail(409, "Заявка уже рассмотрена");
@@ -142,8 +201,9 @@ export function verificationStore(db, { adminIds, fail, mutate }) {
     list(user, state) {
       requireReviewer(user);
       const reviewers = new Set(state.users.filter(isReviewer).map((candidate) => candidate.id));
-      return pending.all().map((application) => ({
+      return pending.all().map(({ privateDetails, ...application }) => ({
         ...application,
+        ...JSON.parse(unseal(key, application.ticket, "details", privateDetails).toString()),
         reviewer: reviewers.has(application.user),
       }));
     },
@@ -151,7 +211,7 @@ export function verificationStore(db, { adminIds, fail, mutate }) {
       requireReviewer(user);
       const row = photo.get(id);
       if (!row) fail(404, "Фото больше недоступно");
-      return row.photo;
+      return unseal(key, id, "photo", row.photo);
     },
     review(user, id, decision) {
       requireReviewer(user);

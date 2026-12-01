@@ -80,7 +80,9 @@ const adminIds = new Set(
     .map(Number)
     .filter((id) => Number.isSafeInteger(id) && id > 0),
 );
-const verification = verificationStore(db, { adminIds, fail, mutate });
+const verification = verificationStore(db, {
+  adminIds, fail, mutate, encryptionKey: process.env.VERIFICATION_KEY,
+});
 if (production)
   mutate((state) => {
     // Drop undelivered notifications from earlier versions before starting the bot.
