@@ -417,10 +417,35 @@ test("Удаление чата очищает только историю те�
     ["Новое сообщение"],
   );
   assert.equal(visible.views, undefined);
+  assert.equal(visible.unread, 1);
+  change(s, neighbor, "read-chat", { chat, through: visible.messageCursor });
+  assert.equal(present(s, neighbor).chats[0].unread, 0);
   change(s, neighbor, "delete-chat", { chat });
   assert.equal(change(s, neighbor, "chat", { post }), chat);
   assert.equal(present(s, neighbor).chats[0].messages.length, 0);
   change(s, owner, "start", { chat, due: Date.now() + 3600_000 });
   assert.throws(() => change(s, neighbor, "delete-chat", { chat }));
   assert.equal(present(s, neighbor).chats[0].status, "active");
+});
+
+test("Непрочитанные считаются для каждого участника по показанным сообщениям", () => {
+  const s = residents();
+  const [owner, neighbor, outsider] = s.users.map((user) => user.id);
+  const post = change(s, owner, "post", { kind: "request", title: "Нужна зарядка" });
+  const chat = change(s, neighbor, "chat", { post });
+  const opened = present(s, owner).chats[0];
+  assert.equal(opened.unread, 1);
+  assert.equal(present(s, neighbor).chats[0].unread, 0);
+  assert.throws(() => change(s, outsider, "read-chat", { chat, through: opened.messageCursor }));
+  change(s, neighbor, "message", { chat, text: "Уже могу подойти" });
+  change(s, owner, "message", { chat, text: "Спасибо!" });
+  change(s, owner, "read-chat", { chat, through: opened.messageCursor });
+  assert.equal(present(s, owner).chats[0].unread, 1);
+  assert.equal(present(s, neighbor).chats[0].unread, 1);
+  const latest = present(s, owner).chats[0];
+  assert.throws(() => change(s, owner, "read-chat", { chat, through: latest.messageCursor + 1 }));
+  change(s, owner, "read-chat", { chat, through: latest.messageCursor });
+  change(s, owner, "read-chat", { chat, through: opened.messageCursor });
+  assert.equal(present(JSON.parse(JSON.stringify(s)), owner).chats[0].unread, 0);
+  assert.equal(present(s, neighbor).chats[0].unread, 1);
 });

@@ -101,10 +101,11 @@ test(
     assert.equal(listing.owner, alice.me);
     const { value: chat } = await action(bob, "chat", { post: pub.value });
     await action(bob, "message", { chat, text: "Могу зайти сейчас" });
-    assert.equal(
-      (await api("state", undefined, alice.token))[1].chats[0].messages[0].text,
-      "Могу зайти сейчас",
-    );
+    const inbox = (await api("state", undefined, alice.token))[1].chats[0];
+    assert.equal(inbox.messages[0].text, "Могу зайти сейчас");
+    assert.equal(inbox.unread, 1);
+    await action(alice, "read-chat", { chat, through: inbox.messageCursor });
+    assert.equal((await api("state", undefined, alice.token))[1].chats[0].unread, 0);
     await action(alice, "start", { chat, due: Date.now() + 7200000 });
     await action(bob, "confirm", { chat });
     await action(alice, "confirm", { chat, clean: true });

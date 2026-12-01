@@ -371,12 +371,21 @@ export function present(s, id) {
             hidden: true,
           }
         : { ...publication, category: categoryName(publication.category) }),
-    chats: chats
-      .map(({ views, messages, ...chat }) => ({
+    chats: chats.map(({ views, messages, ...chat }) => {
+      const view = views?.[id];
+      const cleared = view?.cleared ?? 0;
+      const readThrough = Math.max(cleared, view?.readThrough ?? 0);
+      let unread = 0;
+      for (let index = readThrough; index < messages.length; index++)
+        if (messages[index].from !== id) unread++;
+      return {
         ...chat,
         otherBlocked: blocked.has(chat.owner === id ? chat.guest : chat.owner),
-        messages: messages.slice(views?.[id]?.cleared ?? 0),
-      })),
+        messages: messages.slice(cleared),
+        messageCursor: messages.length,
+        unread,
+      };
+    }),
     reviews: s.reviews,
     favorites: viewer.favorites,
   };
@@ -553,6 +562,15 @@ export function change(s, id, action, b, options = {}) {
     (c) => c.id === b.chat && [c.owner, c.guest].includes(id),
   );
   valid(c, "Чат недоступен");
+  if (action === "read-chat") {
+    valid(!c.views?.[id]?.hidden, "Чат недоступен");
+    valid(Number.isSafeInteger(b.through) && b.through >= 0 && b.through <= c.messages.length,
+      "Не удалось отметить сообщения прочитанными");
+    c.views ??= {};
+    const view = c.views[id] ??= {};
+    view.readThrough = Math.max(view.readThrough ?? 0, view.cleared ?? 0, b.through);
+    return;
+  }
   if (action === "delete-chat") {
     valid(c.status !== "active", "Сначала завершите активную сделку");
     c.views ??= {};

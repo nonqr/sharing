@@ -162,6 +162,25 @@ aside > .brand {
   color: #7046bd;
   font-weight: 670;
 }
+.unread-badge:not([hidden]) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  flex-shrink: 0;
+  min-width: 1.15rem;
+  min-height: 1.15rem;
+  padding: 0.08rem 0.28rem;
+  border-radius: 999px;
+  background: #6841ae;
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.navlink > .unread-badge {
+  margin-left: auto;
+}
 .side-bottom {
   display: flex;
   align-items: center;
@@ -1263,6 +1282,16 @@ progress {
   background: #f2ebfa;
   border-color: #d6c8e7;
 }
+.chat-item-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+.chat-item-heading b {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .chat-item small {
   margin-top: 0.3rem;
 }
@@ -1545,6 +1574,7 @@ dialog .profile-grid {
     padding: 0.35rem 0.15rem calc(0.35rem + env(safe-area-inset-bottom));
   }
   .mobile-nav .navlink {
+    position: relative;
     min-height: 2.85rem;
     display: flex;
     flex: 1;
@@ -1562,6 +1592,16 @@ dialog .profile-grid {
   .mobile-nav .navlink svg {
     width: 21px;
     height: 21px;
+  }
+  .mobile-nav .navlink > .unread-badge {
+    position: absolute;
+    top: 0.08rem;
+    left: calc(50% + 0.3rem);
+    min-width: 1rem;
+    min-height: 1rem;
+    margin-left: 0;
+    padding-inline: 0.22rem;
+    font-size: 0.63rem;
   }
   .hero {
     min-height: 10.3rem;
