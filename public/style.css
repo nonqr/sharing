@@ -1390,6 +1390,29 @@ progress {
 #form-error:empty {
   display: none;
 }
+.admin-feedback {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0 0 0.75rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 0.65rem;
+  background: #f0eaf8;
+  color: #4a336c;
+}
+.admin-feedback:empty {
+  display: none;
+}
+.admin-feedback.is-error {
+  background: #faebef;
+  color: #8c2c40;
+}
+.admin-confirmation {
+  width: min(26rem, calc(100% - 2rem));
+}
+.admin-confirmation > p {
+  margin: 0 0 0.9rem;
+}
 .publication-quota {
   margin: 0 0 0.75rem;
   color: var(--muted);
