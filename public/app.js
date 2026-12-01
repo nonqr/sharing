@@ -26,6 +26,9 @@ const homePage = "board";
 const mainPages = ["board", "catalog", "chats", "profile"];
 const publicationPageSize = 8;
 const catalogPhotoUrls = new Set();
+const adminRequests = new WeakSet();
+let adminConfirmation;
+let adminStateDirty = false;
 let S,
   page = homePage,
   category = "",
@@ -478,6 +481,7 @@ function modal(title, inner, key) {
         icon("close") +
         "</button>") +
     "</div>" +
+    '<p class="admin-feedback" role="status"></p>' +
     inner +
     '<div id="form-error" role="alert"></div>';
   if (!dialog.open) dialog.showModal();
@@ -487,6 +491,7 @@ function modal(title, inner, key) {
 }
 function close(completed = false) {
   if (lockedDialog() && !completed) return;
+  adminConfirmation?.close();
   releaseVerificationImage();
   pendingVerifications = [];
   dialog.close();
@@ -506,7 +511,8 @@ function syncBack() {
   }
 }
 function back() {
-  if (dialog.open) close();
+  if (adminConfirmation?.open) adminConfirmation.close();
+  else if (dialog.open) close();
   else navigate(page === "favorites" ? "catalog" : homePage);
 }
 tg?.BackButton?.onClick(back);
@@ -914,9 +920,9 @@ function adminRow(section, item) {
 
 async function showAdminList(section, index = 1, thread = "") {
   if (!S.verification?.canReview || !Object.hasOwn(adminSections, section)) return;
-  const previousScreen = dialogKey;
+  const view = dialog.firstElementChild;
   const data = await adminList(section, index, thread);
-  if (dialogKey !== previousScreen) return;
+  if (!isCurrentAdminView(view)) return false;
   const pager = [index > 1 && [index - 1, "Назад"], data.hasNext && [index + 1, "Далее"]]
     .filter(Boolean)
     .map(([number, label]) => `<button class="secondary" data-admin-section="${section}" data-admin-index="${number}" data-admin-thread="${esc(thread)}">${label}</button>`)
@@ -935,12 +941,13 @@ async function showAdminList(section, index = 1, thread = "") {
     "admin-list",
   );
   dialog.dataset.adminIndex = index;
+  return true;
 }
 
 async function openVerificationQueue() {
-  const previousScreen = dialogKey;
+  const view = dialog.firstElementChild;
   const queue = await verificationQueue();
-  if (dialogKey !== previousScreen) return;
+  if (!isCurrentAdminView(view)) return false;
   pendingVerifications = queue;
   modal(
     "Заявки на верификацию",
@@ -961,12 +968,14 @@ async function openVerificationQueue() {
       : "<p>Новых заявок нет.</p>") + "</div>",
     "verification-queue",
   );
+  return true;
 }
 async function reviewVerification(ticket) {
   const item = pendingVerifications.find((entry) => entry.ticket === ticket);
   if (!item) return;
+  const view = dialog.firstElementChild;
   const blob = await verificationImage(ticket);
-  if (dialogKey !== "verification-queue") return;
+  if (!isCurrentAdminView(view)) return;
   const resident = u(item.user);
   modal(
     "Проверка заявки",
@@ -997,6 +1006,75 @@ async function reviewVerification(ticket) {
   );
   verificationObjectUrl = URL.createObjectURL(blob);
   dialog.querySelector(".verification-photo").src = verificationObjectUrl;
+}
+
+function isCurrentAdminView(view) {
+  return dialog.open && dialog.firstElementChild === view;
+}
+
+async function runAdmin(message, task) {
+  const view = dialog.firstElementChild;
+  if (!view || !dialog.open || adminRequests.has(view) || adminConfirmation?.open) return;
+  adminRequests.add(view);
+  const feedback = dialog.querySelector(".admin-feedback");
+  const buttons = [...dialog.querySelectorAll('button:not(:disabled):not([data-do="close"]):not([data-do="admin"])')];
+  for (const button of buttons) button.disabled = true;
+  feedback.classList.remove("is-error");
+  feedback.textContent = message;
+  try {
+    await task();
+    if (feedback.textContent === message) feedback.textContent = "";
+  } catch (error) {
+    if (isCurrentAdminView(view)) {
+      feedback.classList.add("is-error");
+      feedback.textContent = error.message;
+    }
+  } finally {
+    adminRequests.delete(view);
+    for (const button of buttons) button.disabled = false;
+  }
+}
+
+function confirmAdmin(message, label) {
+  if (adminConfirmation?.open) return Promise.resolve(false);
+  const prompt = document.createElement("dialog");
+  prompt.className = "admin-confirmation";
+  prompt.setAttribute("aria-label", message);
+  prompt.innerHTML = '<p></p><div class="publication-actions"><button class="secondary" autofocus>Отмена</button>' +
+    '<button class="primary"></button></div>';
+  prompt.querySelector("p").textContent = message;
+  const [cancel, confirm] = prompt.querySelectorAll("button");
+  confirm.textContent = label;
+  cancel.addEventListener("click", () => prompt.close());
+  confirm.addEventListener("click", () => prompt.close("confirm"));
+  document.body.append(prompt);
+  adminConfirmation = prompt;
+  return new Promise((resolve) => {
+    prompt.addEventListener("close", () => {
+      adminConfirmation = undefined;
+      prompt.remove();
+      resolve(prompt.returnValue === "confirm");
+    }, { once: true });
+    prompt.showModal();
+  });
+}
+
+async function saveAdmin(action, reload, question = "", label = "Подтвердить") {
+  const view = dialog.firstElementChild;
+  if (!view || !dialog.open || adminRequests.has(view)) return;
+  if (question && !await confirmAdmin(question, label)) return;
+  if (!isCurrentAdminView(view)) return;
+  await runAdmin("Сохраняем решение…", async () => {
+    await action();
+    adminStateDirty = true;
+    if (!isCurrentAdminView(view)) return;
+    dialog.querySelector(".admin-feedback").textContent = "Решение сохранено. Обновляем список…";
+    try {
+      if (await reload()) dialog.querySelector(".admin-feedback").textContent = "Решение сохранено.";
+    } catch (error) {
+      throw Error("Решение сохранено. Не удалось обновить список. Откройте раздел ещё раз.", { cause: error });
+    }
+  });
 }
 function myPublications() {
   const posts = S.posts.filter((p) => p.owner === S.me && !p.hidden);
@@ -1370,50 +1448,49 @@ document.addEventListener("click", (e) => {
     return;
   }
   if (d.adminSection || d.adminChat) {
-    guarded(() => showAdminList(d.adminSection || "chats", Number(d.adminIndex || 1), d.adminChat || d.adminThread));
+    void runAdmin("Загружаем раздел…", () =>
+      showAdminList(d.adminSection || "chats", Number(d.adminIndex || 1), d.adminChat || d.adminThread),
+    );
     return;
   }
   if (d.catalogReview) {
-    guarded(async () => {
-      const approve = d.catalogReview === "approve";
-      if (!window.confirm(approve ? "Опубликовать объявление в каталоге?" : "Отклонить объявление?")) return;
-      await decideCatalogPost(d.reviewPost, d.catalogReview);
-      S = await state();
-      render();
-      if (dialog.open) await showAdminList("catalog-review", Number(dialog.dataset.adminIndex || 1));
-      toast(approve ? "Объявление опубликовано" : "Объявление отклонено");
-    });
+    const approve = d.catalogReview === "approve";
+    const index = Number(dialog.dataset.adminIndex || 1);
+    void saveAdmin(
+      () => decideCatalogPost(d.reviewPost, d.catalogReview),
+      () => showAdminList("catalog-review", index),
+      approve ? "Опубликовать объявление в каталоге?" : "Отклонить объявление?",
+      approve ? "Опубликовать" : "Отклонить",
+    );
     return;
   }
   if (d.adminReport) {
-    guarded(async () => {
-      if (d.reportDecision === "remove" && !window.confirm("Снять публикацию по жалобе?")) return;
-      await decidePublicationReport(d.adminReport, d.reportDecision);
-      S = await state();
-      render();
-      await showAdminList("reports");
-      toast("Жалоба рассмотрена");
-    });
+    const index = Number(dialog.dataset.adminIndex || 1);
+    void saveAdmin(
+      () => decidePublicationReport(d.adminReport, d.reportDecision),
+      () => showAdminList("reports", index),
+      d.reportDecision === "remove" ? "Снять публикацию по жалобе?" : "",
+      "Снять публикацию",
+    );
     return;
   }
   if (d.adminBlock || d.adminRemove) {
-    guarded(async () => {
-      const block = Boolean(d.adminBlock);
-      if (!window.confirm(block ? "Заблокировать участника и скрыть его публикации?" : "Удалить публикацию из приложения?")) return;
-      const index = Number(dialog.dataset.adminIndex || 1);
-      await adminAction(block ? "block" : "remove-post", d.adminBlock || d.adminRemove);
-      S = await state();
-      render();
-      if (dialog.open) await showAdminList(block ? "users" : "posts", index);
-    });
+    const block = Boolean(d.adminBlock);
+    const index = Number(dialog.dataset.adminIndex || 1);
+    void saveAdmin(
+      () => adminAction(block ? "block" : "remove-post", d.adminBlock || d.adminRemove),
+      () => showAdminList(block ? "users" : "posts", index),
+      block ? "Заблокировать участника и скрыть его публикации?" : "Удалить публикацию из приложения?",
+      block ? "Заблокировать" : "Удалить",
+    );
     return;
   }
   if (d.do === "verification-queue") {
-    guarded(openVerificationQueue);
+    void runAdmin("Загружаем заявки…", openVerificationQueue);
     return;
   }
   if (d.verificationTicket) {
-    guarded(() => reviewVerification(d.verificationTicket));
+    void runAdmin("Загружаем фото заявки…", () => reviewVerification(d.verificationTicket));
     return;
   }
   if (d.publicationsPage) {
@@ -1564,9 +1641,18 @@ document.addEventListener("change", (e) => {
 });
 document.addEventListener("submit", (e) => {
   e.preventDefault();
-  const f = e.target,
-    fd = new FormData(f),
-    b = Object.fromEntries(fd);
+  const f = e.target;
+  if (f.id === "verification-review") {
+    const decision = e.submitter?.value;
+    if (decision) void saveAdmin(
+      () => decideVerification(f.dataset.ticket, decision),
+      openVerificationQueue,
+      decision === "blocked" ? "Подтвердить блокировку профиля за обман?" : "",
+      "Заблокировать",
+    );
+    return;
+  }
+  const b = Object.fromEntries(new FormData(f));
   guarded(async () => {
     const btn =
       e.submitter || f.querySelector("button[type=submit],button:last-child");
@@ -1589,20 +1675,6 @@ document.addEventListener("submit", (e) => {
         close();
         render();
         toast("Заявка отправлена");
-      }
-      if (f.id === "verification-review") {
-        const decision = e.submitter?.value;
-        if (
-          !decision ||
-          (decision === "blocked" &&
-            !window.confirm("Подтвердить блокировку профиля за обман?"))
-        )
-          return;
-        await decideVerification(f.dataset.ticket, decision);
-        S = await state();
-        await openVerificationQueue();
-        render();
-        toast("Решение сохранено");
       }
       if (f.id === "profile-form") {
         await commit("profile", {
@@ -1684,6 +1756,10 @@ dialog.addEventListener("close", () => {
   dialogKey = "";
   afterProfile = null;
   syncBack();
+  if (adminStateDirty) {
+    adminStateDirty = false;
+    void refresh();
+  }
 });
 dialog.addEventListener("click", (e) => {
   if (e.target === dialog) {

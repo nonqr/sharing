@@ -32,7 +32,7 @@ function local(fn) {
     tx.onerror = () => reject(tx.error);
   });
 }
-function apiFetch(route, body, raw = false) {
+function apiFetch(route, body, raw = false, signal) {
   return fetch("./api/" + route, {
     method: body === undefined ? "GET" : "POST",
     headers: {
@@ -42,11 +42,12 @@ function apiFetch(route, body, raw = false) {
         : {}),
     },
     cache: "no-store",
+    signal,
     body: body === undefined ? undefined : raw ? body : JSON.stringify(body),
   });
 }
-async function request(route, body, raw = false) {
-  const res = await apiFetch(route, body, raw);
+async function request(route, body, raw = false, signal) {
+  const res = await apiFetch(route, body, raw, signal);
   const v = await res.json().catch(() => null);
   if (!res.ok || v === null) {
     throw Object.assign(
@@ -193,26 +194,43 @@ export async function submitVerification(firstName, lastName, room, file) {
     "Связь прервалась. Проверьте интернет и попробуйте отправить заявку ещё раз.",
   );
 }
-export const verificationQueue = () => request("verification/queue");
+async function withAdminTimeout(run, write = false) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    return await run(controller.signal);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    throw Error(write
+      ? "Сервер не ответил вовремя. Перед повтором откройте список заново и проверьте результат."
+      : "Сервер не ответил вовремя. Попробуйте открыть раздел ещё раз.");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const adminRequest = (route, body) =>
+  withAdminTimeout((signal) => request(route, body, false, signal), body !== undefined);
+export const verificationQueue = () => adminRequest("verification/queue");
 export const adminList = (section, page, chat = "") =>
-  request(`admin/${section}${chat ? "/" + encodeURIComponent(chat) : ""}?page=${page}`);
-export const adminAction = (action, id) => request("admin/" + action, { id });
+  adminRequest(`admin/${section}${chat ? "/" + encodeURIComponent(chat) : ""}?page=${page}`);
+export const adminAction = (action, id) => adminRequest("admin/" + action, { id });
 export const submitPublicationReport = (post, reason) => request("publication-report", { post, reason });
-export const decidePublicationReport = (id, decision) => request("admin/report", { id, decision });
+export const decidePublicationReport = (id, decision) => adminRequest("admin/report", { id, decision });
 export const decideCatalogPost = (id, decision) =>
-  request("admin/catalog-review", { id, decision });
+  adminRequest("admin/catalog-review", { id, decision });
 export const decideVerification = (ticket, decision) =>
-  request("verification/review", { ticket, decision });
+  adminRequest("verification/review", { ticket, decision });
 export async function verificationImage(ticket) {
-  return privateImage("verification/photo/" + encodeURIComponent(ticket));
+  return withAdminTimeout((signal) => privateImage("verification/photo/" + encodeURIComponent(ticket), signal));
 }
 
 export function catalogPhoto(id) {
   return privateImage("catalog-photo/" + encodeURIComponent(id));
 }
 
-async function privateImage(route) {
-  const res = await apiFetch(route);
+async function privateImage(route, signal) {
+  const res = await apiFetch(route, undefined, false, signal);
   if (!res.ok) throw Error((await res.json()).error);
   return res.blob();
 }
