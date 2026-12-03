@@ -35,6 +35,7 @@ test("Открытые заявки мигрируют в зашифрованн
   assert.equal(Buffer.from(stored.private_details).includes(Buffer.from("Виктория")), false);
   assert.notDeepEqual(Buffer.from(stored.photo), photo);
   assert.equal(store.list(reviewer, state)[0].room, "205А");
+  assert.equal(store.list(reviewer, state)[0].studentNumber, undefined);
   assert.deepEqual(store.photo(reviewer, "ticket"), photo);
   assert.throws(() => verificationStore(db, { ...config, encryptionKey: randomBytes(32).toString("base64url") }),
     /Ключ верификации не подходит/);
@@ -46,7 +47,7 @@ test("Открытые заявки мигрируют в зашифрованн
 });
 
 test(
-  "Фото и имена доступны только администратору, решение закрывает заявку",
+  "Ручная модерация, проверка профиля и хранение двух номеров после одобрения",
   { timeout: 25000 },
   async (t) => {
     const dir = await mkdtemp(path.join(tmpdir(), "kerch-review-"));
@@ -142,8 +143,7 @@ test(
     const profile = { name: "Имя в каталоге", building: 2, floor: 3 };
     const image = Buffer.from([255, 216, 255, 224, 0, 1, 255, 217]);
     const application = {
-      firstName: "Виктория",
-      lastName: "Иванова",
+      studentNumber: "0017293746",
       room: "205А",
       photo: image.toString("base64"),
     };
@@ -248,6 +248,7 @@ test(
       photo: "A".repeat(1_630_000),
     });
     assert.equal(oversized.status, 413);
+    assert.equal((await request("verification/submit", other, { ...application, studentNumber: "12A" })).status, 400);
     const applied = await request(
       "verification/submit",
       applicant,
@@ -263,8 +264,12 @@ test(
     assert.equal((await request("verification/queue", other)).status, 403);
     const listed = (await request("verification/queue", admin)).result[0];
     assert.equal(listed.room, "205А");
+    assert.equal(listed.studentNumber, application.studentNumber);
+    assert.equal(listed.name, profile.name);
     const ticket = listed.ticket;
     const photoPath = "verification/photo/" + ticket;
+    const recordPath = "verification/resident/" + applicant.me;
+    assert.equal((await request(recordPath, admin)).status, 404);
     assert.equal((await request(photoPath, null)).status, 401);
     assert.equal((await request(photoPath, applicant)).status, 403);
     const evidence = await request(photoPath, admin);
@@ -289,6 +294,7 @@ test(
       200,
     );
     assert.equal((await request(photoPath, admin)).status, 404);
+    assert.equal((await request(recordPath, admin)).status, 404);
     assert.equal(
       (await request("verification/submit", applicant, application)).status,
       201,
@@ -316,7 +322,27 @@ test(
     );
     const state = (await request("state", other)).result;
     assert.equal(state.users.find((u) => u.id === applicant.me).verified, true);
-    assert.doesNotMatch(JSON.stringify(state), /Виктория|Иванова|205А/);
+    assert.doesNotMatch(JSON.stringify(state), /0017293746|205А/);
+    assert.equal((await request("verification/photo/" + ticket2, admin)).status, 404);
+    assert.equal((await request(recordPath, null)).status, 401);
+    assert.equal((await request(recordPath, applicant)).status, 403);
+    assert.equal((await request(recordPath, other)).status, 403);
+    const savedNumbers = await request(recordPath, admin);
+    assert.equal(savedNumbers.cache, "no-store");
+    assert.deepEqual(savedNumbers.result, { studentNumber: application.studentNumber, room: application.room });
+    const localDb = new DatabaseSync(path.join(dir, "community.sqlite"), { readOnly: true });
+    try {
+      const saved = localDb.prepare("SELECT photo, private_details, resident_details FROM verification WHERE user=?").get(applicant.me);
+      assert.equal(saved.photo, null);
+      assert.equal(saved.private_details, null);
+      assert.equal(Buffer.from(saved.resident_details).includes(Buffer.from(application.studentNumber)), false);
+      assert.equal(Buffer.from(saved.resident_details).includes(Buffer.from(application.room)), false);
+    } finally {
+      localDb.close();
+    }
+    const residentSummary = (await request("admin/users", admin)).result.items.find((user) => user.id === applicant.me);
+    assert.equal(residentSummary.hasVerificationNumbers, true);
+    assert.equal(residentSummary.studentNumber, undefined);
     assert.equal(state.posts.find((entry) => entry.id === awaitingVerification).status, "free");
     assert.equal(state.publicationWarningAccepted, false);
     const directListing = { ...listing, title: "Настольный органайзер" };
@@ -419,11 +445,14 @@ test(
     );
     assert.equal((await request("state", other)).status, 401);
     assert.equal((await login(102)).status, 403);
+    assert.equal((await request("verification/photo/" + ticket3, admin)).status, 404);
+    assert.equal((await request("verification/resident/" + other.me, admin)).status, 404);
     const applicantState = (await request("state", applicant)).result;
     assert.equal(applicantState.chats.find((chat) => chat.id === cancelledByBlock).status, "cancelled");
     assert.equal((await request("admin/block", admin, { id: applicant.me })).status, 200);
     assert.equal((await request("state", applicant)).status, 401);
     assert.equal((await login(101)).status, 403);
+    assert.deepEqual((await request(recordPath, admin)).result, savedNumbers.result);
     assert.equal((await request("admin/users", admin)).result.items.find((user) => user.id === applicant.me).blocked, true);
     assert.equal((await request("state", admin)).result.posts.length, 0);
     assert.equal(

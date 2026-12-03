@@ -155,7 +155,7 @@ export function photo(file) {
     return (await request("photo", blob, true)).url;
   });
 }
-export async function submitVerification(firstName, lastName, room, file) {
+export async function submitVerification(studentNumber, room, file) {
   let photo;
   try {
     photo = await preparePhoto(file, 1600, (canvas) => {
@@ -178,7 +178,7 @@ export async function submitVerification(firstName, lastName, room, file) {
       "Не удалось подготовить фото. Попробуйте сделать новый снимок или выбрать другой JPEG.",
     );
   }
-  const payload = { firstName, lastName, room, photo };
+  const payload = { studentNumber, room, photo };
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       return await request("verification/submit", payload);
@@ -212,6 +212,7 @@ async function withAdminTimeout(run, write = false) {
 const adminRequest = (route, body) =>
   withAdminTimeout((signal) => request(route, body, false, signal), body !== undefined);
 export const verificationQueue = () => adminRequest("verification/queue");
+export const verificationNumbers = (id) => adminRequest("verification/resident/" + encodeURIComponent(id));
 export const adminList = (section, page, chat = "") =>
   adminRequest(`admin/${section}${chat ? "/" + encodeURIComponent(chat) : ""}?page=${page}`);
 export const adminAction = (action, id) => adminRequest("admin/" + action, { id });

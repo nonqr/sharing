@@ -28,14 +28,6 @@ function unseal(key, ticket, field, stored) {
   return Buffer.concat([cipher.update(data.subarray(header)), cipher.final()]);
 }
 
-function verificationName(value, field, fail) {
-  const name = typeof value === "string" ? value.trim().normalize("NFC") : "";
-  if (!/^[\p{L}\p{M}][\p{L}\p{M} '\u2019-]{0,59}$/u.test(name)) {
-    fail(400, "Проверьте поле «" + field + "»");
-  }
-  return name;
-}
-
 export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = "" }) {
   const key = Buffer.from(encryptionKey, "base64url");
   if ((adminIds.size || encryptionKey) && (key.length !== 32 || key.toString("base64url") !== encryptionKey))
@@ -48,6 +40,7 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
     last_name TEXT,
     room TEXT,
     private_details BLOB,
+    resident_details BLOB,
     photo BLOB,
     submitted INTEGER NOT NULL
   )`);
@@ -62,6 +55,9 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
   }
   if (!columns.has("private_details")) {
     db.exec("ALTER TABLE verification ADD COLUMN private_details BLOB");
+  }
+  if (!columns.has("resident_details")) {
+    db.exec("ALTER TABLE verification ADD COLUMN resident_details BLOB");
   }
   if (key.length) {
     const fingerprint = createHash("sha256").update(key).digest("hex");
@@ -102,6 +98,15 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
   const photo = db.prepare(
     "SELECT photo FROM verification WHERE ticket = ? AND status = 'pending'",
   );
+  const pendingDetails = db.prepare(
+    "SELECT user, private_details AS privateDetails FROM verification WHERE ticket = ? AND status = 'pending'",
+  );
+  const residentDetails = db.prepare(
+    "SELECT ticket, resident_details AS details FROM verification WHERE user=? AND resident_details IS NOT NULL",
+  );
+  const hasResidentDetails = db.prepare(
+    "SELECT 1 FROM verification WHERE user=? AND resident_details IS NOT NULL",
+  );
   const submit = db.prepare(
     "INSERT INTO verification(user,ticket,status,private_details,photo,submitted) " +
     "VALUES(?,?,'pending',?,?,?) ON CONFLICT(user) DO UPDATE SET " +
@@ -110,8 +115,8 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
       "WHERE verification.status = 'rejected'",
   );
   const decide = db.prepare(
-    "UPDATE verification SET status=?, first_name=NULL, last_name=NULL, room=NULL, private_details=NULL, photo=NULL " +
-      "WHERE ticket=? AND status='pending' RETURNING user",
+    "UPDATE verification SET status=?, first_name=NULL, last_name=NULL, room=NULL, private_details=NULL, photo=NULL, resident_details=? " +
+      "WHERE ticket=? AND status='pending'",
   );
   const clearApplication = db.prepare(
     "UPDATE verification SET status='blocked', first_name=NULL, last_name=NULL, room=NULL, private_details=NULL, photo=NULL WHERE user=?",
@@ -151,11 +156,20 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
         status: status.get(user.id)?.status ?? "unverified",
       };
     },
+    hasResidentDetails(id) {
+      return Boolean(hasResidentDetails.get(id));
+    },
+    residentDetails(user, id) {
+      requireReviewer(user);
+      const row = residentDetails.get(id);
+      if (!row) fail(404, "Сохранённых номеров нет");
+      return JSON.parse(unseal(key, row.ticket, "resident", row.details).toString());
+    },
     submit(user, data) {
       if (!adminIds.size) fail(503, "Верификация сейчас недоступна");
       if (!user.building) fail(403, "Сначала укажите корпус и этаж");
-      const firstName = verificationName(data?.firstName, "Имя", fail);
-      const lastName = verificationName(data?.lastName, "Фамилия", fail);
+      const studentNumber = typeof data?.studentNumber === "string" ? data.studentNumber.trim() : "";
+      if (!/^[0-9]{1,24}$/.test(studentNumber)) fail(400, "Укажите номер студенческого билета цифрами");
       const room =
         typeof data?.room === "string" ? data.room.trim().normalize("NFC") : "";
       if (!/^[\p{L}\d /-]{1,12}$/u.test(room) || !/\d/.test(room)) {
@@ -191,7 +205,7 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
         const result = submit.run(
           user.id,
           ticket,
-          seal(key, ticket, "details", JSON.stringify({ firstName, lastName, room })),
+          seal(key, ticket, "details", JSON.stringify({ studentNumber, room })),
           seal(key, ticket, "photo", image),
           Date.now(),
         );
@@ -201,12 +215,16 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
     },
     list(user, state) {
       requireReviewer(user);
-      const reviewers = new Set(state.users.filter(isReviewer).map((candidate) => candidate.id));
-      return pending.all().map(({ privateDetails, ...application }) => ({
-        ...application,
-        ...JSON.parse(unseal(key, application.ticket, "details", privateDetails).toString()),
-        reviewer: reviewers.has(application.user),
-      }));
+      const residents = new Map(state.users.map((candidate) => [candidate.id, candidate]));
+      return pending.all().map(({ privateDetails, ...application }) => {
+        const { studentNumber, room } = JSON.parse(unseal(key, application.ticket, "details", privateDetails).toString());
+        const applicant = residents.get(application.user);
+        return {
+          ...application, studentNumber, room,
+          name: applicant?.name ?? "Участник",
+          reviewer: Boolean(applicant && isReviewer(applicant)),
+        };
+      });
     },
     photo(user, id) {
       requireReviewer(user);
@@ -220,8 +238,14 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
         fail(400, "Выберите решение");
       }
       mutate((state) => {
-        const row = decide.get(decision, id);
+        const row = pendingDetails.get(id);
         if (!row) fail(409, "Эта заявка уже рассмотрена");
+        let saved = null;
+        if (decision === "approved") {
+          const { studentNumber, room } = JSON.parse(unseal(key, id, "details", row.privateDetails).toString());
+          if (studentNumber && room) saved = seal(key, id, "resident", JSON.stringify({ studentNumber, room }));
+        }
+        decide.run(decision, saved, id);
         if (decision === "blocked") blockResident(state, row.user);
         if (decision === "approved") {
           state.users.find((candidate) => candidate.id === row.user).verified = true;

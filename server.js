@@ -223,6 +223,10 @@ const server = http.createServer(async (req, res) => {
       }
       if (route === "/api/verification/queue" && method === "GET")
         return json(verification.list(user, state));
+      const verificationRecord = route.match(/^\/api\/verification\/resident\/([a-f0-9-]{36})$/);
+      if (verificationRecord && method === "GET") {
+        return json(verification.residentDetails(user, verificationRecord[1]));
+      }
       const catalogPhoto = route.match(/^\/api\/catalog-photo\/([a-f0-9-]{36})$/);
       if (catalogPhoto && method === "GET") {
         const photo = db.prepare("SELECT content, owner FROM media WHERE id=?").get(catalogPhoto[1]);

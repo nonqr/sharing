@@ -36,6 +36,7 @@ export function readAdmin(state, section, page, id, verification, fail) {
       floor: user.floor,
       blocked: user.blocked === true,
       verification: verification.profile(user).status,
+      hasVerificationNumbers: verification.hasResidentDetails(user.id),
       canBlock: !verification.isReviewer(user) && !user.blocked,
     }));
   if (["posts", "publication-review", "catalog-review"].includes(section)) {

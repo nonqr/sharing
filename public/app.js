@@ -9,6 +9,7 @@ import {
   demo,
   submitVerification,
   verificationQueue,
+  verificationNumbers,
   verificationImage,
   decideVerification,
   adminList,
@@ -840,7 +841,7 @@ function verificationBanner() {
       "Подтверди, что живёшь в общежитии, чтобы объявления и запросы проходили проверку автоматически.",
     pending: "Заявка отправлена. Статус появится здесь после проверки.",
     rejected:
-      "Заявка отклонена. Проверь имя, фамилию и читаемость фотографии и отправь заявку снова.",
+      "Заявка отклонена. Сверь номера и убедись, что их видно на снимке. Затем отправь заявку снова.",
   }[status];
   const canSubmit =
     details.enabled &&
@@ -861,17 +862,11 @@ function verificationBanner() {
 function verificationForm() {
   modal(
     "Верификация профиля",
-    '<form id="verification-form"><p>Сфотографируй студенческий билет на фоне двери своей комнаты.</p>' +
-      '<div class="formrow">' +
+    '<form id="verification-form"><p>Сфотографируй студенческий на фоне двери своей комнаты. На билете достаточно показать номер. Портрет, ФИО и остальные данные можно закрыть листком бумаги. Если на двери есть номер комнаты, оставь его видимым.</p>' +
       field(
-        "Фамилия",
-        '<input name="lastName" maxlength="60" autocomplete="family-name" required>',
+        "Номер студенческого билета",
+        '<input name="studentNumber" type="text" inputmode="numeric" pattern="[0-9]{1,24}" maxlength="24" autocomplete="off" placeholder="Только цифры" required>',
       ) +
-      field(
-        "Имя",
-        '<input name="firstName" maxlength="60" autocomplete="given-name" required>',
-      ) +
-      "</div>" +
       field(
         "Номер комнаты",
         '<input name="room" maxlength="12" placeholder="Например, 205А" required>',
@@ -880,7 +875,7 @@ function verificationForm() {
         "Фото студенческого билета",
         '<input name="evidence" type="file" accept="image/*" capture="environment" required>',
       ) +
-      '<p class="verification-privacy"><b>Конфиденциально.</b> Имя, фамилию, номер комнаты и фото увидит только проверяющий. После решения фото и данные заявки удаляются. За обман профиль блокируется.</p>' +
+      '<p class="verification-privacy">Фото увидит только проверяющий. Мы удалим его после решения. После одобрения остаются два зашифрованных номера. Они доступны проверяющему для подтверждения проживания и разбора нарушений.</p>' +
       '<button type="submit" class="primary wide">Отправить на проверку</button></form>',
     "verification",
   );
@@ -915,7 +910,11 @@ function adminRow(section, item) {
   if (section === "users") {
     const statuses = { unverified: "Без верификации", pending: "На проверке", approved: "Верифицирован", rejected: "Заявка отклонена" };
     const location = item.building ? `Корпус ${item.building} · этаж ${item.floor}` : "Без регистрации";
-    return `<div class="admin-row"><div><b>${esc(item.name)}</b><small>${location} · ${item.blocked ? "Заблокирован" : statuses[item.verification]}</small></div>${item.canBlock ? `<button class="secondary danger" data-admin-block="${esc(item.id)}">Заблокировать</button>` : ""}</div>`;
+    const actions = [
+      item.hasVerificationNumbers ? `<button class="secondary" data-verification-record="${esc(item.id)}">Номера верификации</button>` : "",
+      item.canBlock ? `<button class="secondary danger" data-admin-block="${esc(item.id)}">Заблокировать</button>` : "",
+    ].join("");
+    return `<div class="admin-row"><div><b>${esc(item.name)}</b><small>${location} · ${item.blocked ? "Заблокирован" : statuses[item.verification]}</small></div>${actions ? `<div class="publication-actions">${actions}</div>` : ""}</div>`;
   }
   if (section === "posts" || section === "publication-review") {
     const kind = item.kind === "request" ? "Запрос" : "Объявление";
@@ -974,7 +973,7 @@ async function openVerificationQueue() {
               '<button class="rowlink" data-verification-ticket="' +
               esc(item.ticket) +
               '">' +
-              esc(item.lastName + " " + item.firstName) +
+              esc(item.name) +
               (item.user === S.me ? " · ваша заявка" : "") +
               "<small>" +
               new Date(item.submitted).toLocaleDateString("ru-RU") +
@@ -999,17 +998,17 @@ async function reviewVerification(ticket) {
       esc(ticket) +
       '">' +
       '<div class="verification-review-heading"><h3>' +
-      esc(item.lastName + " " + item.firstName) +
+      esc(item.name) +
       "</h3>" +
       (resident
         ? "<p>Корпус " +
           resident.building +
           " · этаж " +
           resident.floor +
-          " · комната " +
-          esc(item.room || "не указана в старой заявке") +
           "</p>"
         : "") +
+      `<p>Комната ${esc(item.room || "не указана в старой заявке")}</p>` +
+      `<p>Номер студенческого билета ${esc(item.studentNumber || "не указан в старой заявке")}</p>` +
       '</div><img class="verification-photo" alt="Студенческий билет на фоне двери">' +
       '<div class="verification-actions">' +
       '<button type="submit" class="primary" value="approved">Одобрить</button>' +
@@ -1022,6 +1021,20 @@ async function reviewVerification(ticket) {
   );
   verificationObjectUrl = URL.createObjectURL(blob);
   dialog.querySelector(".verification-photo").src = verificationObjectUrl;
+}
+
+async function showVerificationNumbers(id) {
+  const view = dialog.firstElementChild;
+  const index = Number(dialog.dataset.adminIndex || 1);
+  const { studentNumber, room } = await verificationNumbers(id);
+  if (!isCurrentAdminView(view)) return;
+  modal(
+    "Номера верификации",
+    `<button class="textbtn" data-admin-section="users" data-admin-index="${index}">К списку участников</button>
+      <div class="verification-review-heading"><h3>${esc(u(id)?.name || "Участник")}</h3>
+      <p>Номер студенческого билета ${esc(studentNumber)}</p><p>Комната ${esc(room)}</p></div>`,
+    "admin-verification-numbers",
+  );
 }
 
 function isCurrentAdminView(view) {
@@ -1534,6 +1547,10 @@ document.addEventListener("click", (e) => {
     void runAdmin("Загружаем фото заявки…", () => reviewVerification(d.verificationTicket));
     return;
   }
+  if (d.verificationRecord) {
+    void runAdmin("Загружаем номера…", () => showVerificationNumbers(d.verificationRecord));
+    return;
+  }
   if (d.publicationsPage) {
     const section = b.closest("#my-publications");
     publicationsPage += Number(d.publicationsPage);
@@ -1709,7 +1726,7 @@ document.addEventListener("submit", (e) => {
         if (!file) throw Error("Добавьте фото студенческого билета");
         btn.textContent = "Отправляем фото…";
         try {
-          S = await submitVerification(b.firstName, b.lastName, b.room, file);
+          S = await submitVerification(b.studentNumber, b.room, file);
         } finally {
           btn.textContent = "Отправить на проверку";
         }
@@ -1798,6 +1815,7 @@ dialog.addEventListener("cancel", (e) => {
 });
 dialog.addEventListener("close", () => {
   if (dialog.open) return;
+  if (dialog.dataset.screen === "admin-verification-numbers") dialog.replaceChildren();
   releaseVerificationImage();
   pendingVerifications = [];
   dialogKey = "";
