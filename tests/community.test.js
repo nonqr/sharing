@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { startBot } from "../bot.js";
 import {
   blank,
   person,
@@ -448,4 +449,63 @@ test("Непрочитанные считаются для каждого уча
   change(s, owner, "read-chat", { chat, through: opened.messageCursor });
   assert.equal(present(JSON.parse(JSON.stringify(s)), owner).chats[0].unread, 0);
   assert.equal(present(s, neighbor).chats[0].unread, 1);
+});
+
+test("Бот объединяет сообщения в чате и пропускает уже прочитанные", async (t) => {
+  const s = residents();
+  const [owner, neighbor] = s.users;
+  owner.telegram = 101;
+  neighbor.telegram = 102;
+  let now = Date.now();
+  let deliver;
+  const sent = [];
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", (fn) => { deliver = fn; });
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url.endsWith("/getUpdates")) return new Promise(() => {});
+    if (url.endsWith("/sendMessage")) sent.push(JSON.parse(options.body));
+    return { json: async () => ({ ok: true }) };
+  });
+  startBot({
+    token: "test-only",
+    url: "https://example.test/kerch/",
+    db: { prepare: () => ({ get: () => undefined }) },
+    read: () => s,
+    mutate: (fn) => fn(s),
+    adminIds: new Set(),
+  });
+  const post = change(s, owner.id, "post", item);
+  const chat = change(s, neighbor.id, "chat", { post });
+  const message = (from, text) => change(s, from, "message", { chat, text });
+  message(neighbor.id, "Первое личное сообщение");
+  message(neighbor.id, "Второе личное сообщение");
+  assert.equal(s.queue.length, 1);
+  await deliver();
+  assert.equal(sent.length, 0);
+  now += 10_000;
+  await deliver();
+  assert.deepEqual(sent, [{
+    chat_id: owner.telegram,
+    text: "В Керчь.Шеринг есть непрочитанные сообщения.",
+    reply_markup: { inline_keyboard: [[{
+      text: "Открыть чат",
+      web_app: { url: "https://example.test/kerch/?chat=" + chat + "#chats" },
+    }]] },
+  }]);
+
+  message(owner.id, "Ответ успели прочитать");
+  const visible = present(s, neighbor.id).chats[0];
+  change(s, neighbor.id, "read-chat", { chat, through: visible.messageCursor });
+  now += 15_000;
+  await deliver();
+  assert.equal(s.queue.length, 0);
+  assert.equal(sent.length, 1);
+
+  message(owner.id, "Ещё один ответ");
+  change(s, neighbor.id, "notifications", { enabled: false });
+  message(owner.id, "Уведомления отключены");
+  assert.equal(s.queue.length, 0);
+  now += 15_000;
+  await deliver();
+  assert.equal(sent.length, 1);
 });

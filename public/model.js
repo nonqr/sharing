@@ -279,6 +279,18 @@ function notice(s, to, text, buttons) {
   s.queue.push(job);
   return job;
 }
+
+export function unreadMessages(chat, id) {
+  const view = chat.views?.[id];
+  if (view?.hidden || (chat.owner !== id && chat.guest !== id)) return 0;
+  const readThrough = Math.max(view?.cleared ?? 0, view?.readThrough ?? 0);
+  let unread = 0;
+  for (let index = readThrough; index < chat.messages.length; index++) {
+    if (chat.messages[index].from !== id) unread++;
+  }
+  return unread;
+}
+
 const day = 24 * 60 * 60 * 1000;
 export function canCompleteRequest(post) {
   return post.kind === "request" && !post.withdrawn &&
@@ -371,19 +383,16 @@ export function present(s, id) {
             hidden: true,
           }
         : { ...publication, category: categoryName(publication.category) }),
-    chats: chats.map(({ views, messages, ...chat }) => {
+    chats: chats.map((conversation) => {
+      const { views, messages, ...chat } = conversation;
       const view = views?.[id];
       const cleared = view?.cleared ?? 0;
-      const readThrough = Math.max(cleared, view?.readThrough ?? 0);
-      let unread = 0;
-      for (let index = readThrough; index < messages.length; index++)
-        if (messages[index].from !== id) unread++;
       return {
         ...chat,
         otherBlocked: blocked.has(chat.owner === id ? chat.guest : chat.owner),
         messages: messages.slice(cleared),
         messageCursor: messages.length,
-        unread,
+        unread: unreadMessages(conversation, id),
       };
     }),
     reviews: s.reviews,
@@ -579,11 +588,12 @@ export function change(s, id, action, b, options = {}) {
   }
   const item = s.posts.find((p) => p.id === c.post);
   const other = c.owner === id ? c.guest : c.owner;
+  const neighbor = s.users.find((user) => user.id === other);
   const confirmingRequest = action === "confirm" && c.status === "talk" && item.kind === "request";
   if (action === "message" || action === "start" || confirmingRequest) {
     valid(!c.views?.[id]?.hidden, "Сначала откройте чат снова");
     valid(
-      !s.users.find((user) => user.id === other).blocked,
+      !neighbor.blocked,
       "Профиль соседа недоступен",
     );
   }
@@ -592,6 +602,15 @@ export function change(s, id, action, b, options = {}) {
     c.messages.push({ from: id, text: str(b.text, 2000), at });
     if (c.views?.[other]) c.views[other].hidden = false;
     if (c.status !== "closed" && item.status === "free") item.activityAt = at;
+    if (
+      neighbor.telegram && neighbor.notificationsEnabled !== false &&
+      !s.queue.some((job) => job.unreadChat && job.chat === c.id && job.to === other)
+    ) {
+      const job = notice(s, other, "В Керчь.Шеринг есть непрочитанные сообщения.");
+      job.unreadChat = true;
+      job.chat = c.id;
+      job.next = at + 10_000;
+    }
     return;
   }
   if (action === "start") {
@@ -675,7 +694,7 @@ export function change(s, id, action, b, options = {}) {
     });
     notice(s, other, "Сосед оставил вам отзыв и оценку " + b.stars + " из 5.");
   } else throw new Error("Неизвестное действие");
-  for (const u of [me, s.users.find((u) => u.id === other)])
+  for (const u of [me, neighbor])
     for (const badge of stats(s, u.id).earned)
       if (!u.badges.includes(badge)) {
         u.badges.push(badge);

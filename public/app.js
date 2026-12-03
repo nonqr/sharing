@@ -1290,7 +1290,7 @@ function chatPanel(c, activated) {
 }
 function renderChats(activated = "") {
   const target = document.querySelector("#maincontent");
-  const c = chat(openChat) || S.chats[0];
+  const c = chat(openChat) || S.chats.find((entry) => entry.unread > 0) || S.chats[0];
   openChat = c?.id || "";
   target.innerHTML =
     '<h1 class="messages-heading">Сообщения</h1>' +
@@ -1870,6 +1870,10 @@ try {
   S = await login();
   const requested = location.hash.slice(1);
   page = Object.hasOwn(pages, requested) ? requested : homePage;
+  if (page === "chats") {
+    const linkedChat = new URLSearchParams(location.search).get("chat");
+    openChat = chat(linkedChat)?.id ?? "";
+  }
   render();
   showWelcome();
   showLinkedPublication();

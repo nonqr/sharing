@@ -1,4 +1,4 @@
-import { change, expirePublications } from "./public/model.js";
+import { change, expirePublications, unreadMessages } from "./public/model.js";
 export function startBot({ token, url, db, read, mutate, adminIds }) {
   const call = async (method, body) => {
     const res = await fetch(
@@ -119,12 +119,14 @@ export function startBot({ token, url, db, read, mutate, adminIds }) {
           );
         const recipient = n.telegram || user?.telegram;
         const adminNotice = n.catalogReview || n.moderationAlert;
+        const chatNotice = n.unreadChat && state.chats.find((c) => c.id === n.chat);
         if (
           !state.queue.some((job) => job.id === n.id) ||
           !recipient ||
           user?.blocked ||
           (adminNotice && !adminIds.has(recipient)) ||
-          (!adminNotice && user?.notificationsEnabled === false)
+          (!adminNotice && user?.notificationsEnabled === false) ||
+          (n.unreadChat && (!chatNotice || !unreadMessages(chatNotice, n.to)))
         ) {
           mutate((s) => {
             s.queue = s.queue.filter((x) => x.id !== n.id);
@@ -133,6 +135,12 @@ export function startBot({ token, url, db, read, mutate, adminIds }) {
         }
         try {
           const buttons = [[open]];
+          if (chatNotice) {
+            const target = new URL(url);
+            target.searchParams.set("chat", chatNotice.id);
+            target.hash = "chats";
+            buttons[0] = [{ text: "Открыть чат", web_app: { url: target.href } }];
+          }
           if (n.publicationExpiry) {
             const active = state.posts.some(
               (p) =>
