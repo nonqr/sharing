@@ -14,7 +14,7 @@ import {
 } from "./public/model.js";
 import { telegramAvatar, telegramUser } from "./auth.js";
 import { startBot } from "./bot.js";
-import { moderatePublications, readAdmin, recordRejectedRequest, removePublication, reportPublication, resolvePublicationReport, reviewCatalogPost } from "./admin.js";
+import { moderatePublications, readAdmin, recordRejectedRequest, removePublication, reportPublication, resolvePublicationReport, resolveVerifiedPublications, reviewPublication } from "./admin.js";
 import { MAX_VERIFICATION_BODY, verificationStore } from "./verification.js";
 const root = path.dirname(fileURLToPath(import.meta.url)),
   web = path.join(root, "public");
@@ -89,6 +89,7 @@ if (production)
     const retiredNotice = /^(?:До возврата «.*» осталось \d+ мин\.|Объявление «.*» (?:одобрено и опубликовано в каталоге|отклонено модератором)\.)$/s;
     state.queue = state.queue.filter((job) => !job.verificationTicket && !retiredNotice.test(job.text));
     moderatePublications(state, fail);
+    resolveVerifiedPublications(state);
   });
 const supportName = (process.env.SUPPORT_TELEGRAM_USERNAME || "").trim();
 const supportUrl = /^[a-zA-Z0-9_]{5,32}$/.test(supportName)
@@ -213,7 +214,7 @@ const server = http.createServer(async (req, res) => {
       if (route.startsWith("/api/admin/")) verification.requireReviewer(user);
       if (method === "GET" && route.startsWith("/api/admin/")) {
         const [, section, target] = route.match(
-          /^\/api\/admin\/(users|posts|chats|catalog-review|reports)(?:\/([a-f0-9-]{36}))?$/,
+          /^\/api\/admin\/(users|posts|chats|publication-review|catalog-review|reports)(?:\/([a-f0-9-]{36}))?$/,
         ) || [];
         const page = Number(url.searchParams.get("page") ?? 1);
         if (!section || (target && section !== "chats")) fail(404, "Раздел не найден");
@@ -259,12 +260,12 @@ const server = http.createServer(async (req, res) => {
         mutate((current) => resolvePublicationReport(current, data.id, data.decision === "remove", id, fail));
         return json({ ok: true });
       }
-      if (route === "/api/admin/catalog-review") {
+      if (route === "/api/admin/publication-review" || route === "/api/admin/catalog-review") {
         const data = JSON.parse((await body(req, 4000)).toString());
         if (typeof data?.id !== "string" || !/^[a-f0-9-]{36}$/.test(data.id) ||
             !["approve", "reject"].includes(data.decision))
-          fail(400, "Проверьте решение и объявление");
-        mutate((current) => reviewCatalogPost(current, data.id, data.decision === "approve", fail));
+          fail(400, "Проверьте решение и публикацию");
+        mutate((current) => reviewPublication(current, data.id, data.decision === "approve", fail));
         return json({ ok: true });
       }
       if (route === "/api/admin/block" || route === "/api/admin/remove-post") {
@@ -293,13 +294,13 @@ const server = http.createServer(async (req, res) => {
         return json({ ok: true });
       }
       if (route === "/api/photo") {
-        if (user.verified !== true) fail(403, "Для публикации пройдите верификацию в профиле");
+        if (!user.building) fail(403, "Сначала укажите корпус и этаж");
         const bytes = await body(req, 800000);
         if (bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255)
           fail(400, "Ожидается изображение JPEG");
         const image = uid();
         const owner = read().users.find((candidate) => candidate.id === id);
-        if (owner?.verified !== true || owner.blocked) fail(403, "Загрузка недоступна");
+        if (!owner?.building || owner.blocked) fail(403, "Загрузка недоступна");
         db.prepare("INSERT INTO media VALUES(?,?,?)").run(image, id, bytes);
         return json({ url: "/media/" + image });
       }
@@ -314,12 +315,14 @@ const server = http.createServer(async (req, res) => {
             .prepare("SELECT result FROM operations WHERE actor=? AND id=?")
             .get(id, b.operation);
           if (saved) return JSON.parse(saved.result);
-          if (production && b.action === "post" && b.data?.kind === "item" && !adminIds.size)
-            fail(503, "Модерация каталога временно недоступна");
+          const createsPublication = production && b.action === "post";
+          const needsReview = createsPublication && actor.verified !== true;
+          if (needsReview && !adminIds.size)
+            fail(503, "Модерация публикаций временно недоступна");
           let result;
           try {
             result = change(s, id, b.action, b.data, {
-              reviewCatalog: production,
+              liveModeration: production,
               photoAllowed: (v) =>
                 typeof v === "string" &&
                 v.startsWith("/media/") &&
@@ -328,16 +331,17 @@ const server = http.createServer(async (req, res) => {
                   .get(v.slice(7), id),
             }) ?? null;
           } catch (error) {
-            if (!production || b.action !== "post" || b.data?.kind !== "request" || error.status !== 422)
+            if (!createsPublication || b.data?.kind !== "request" || error.status !== 422)
               throw error;
             recordRejectedRequest(s, actor, adminIds);
             result = { requestModerationError: error.message };
           }
-          if (production && b.action === "post" && b.data.kind === "item") {
+          if (needsReview && typeof result === "string") {
+            const subject = b.data.kind === "request" ? "Новый запрос ждёт" : "Новое объявление ждёт";
             for (const telegram of adminIds)
               s.queue.push({
-                id: uid(), telegram, catalogReview: result, tries: 0, next: 0,
-                text: "Новое объявление ждёт проверки. Откройте «Мой профиль» → «Админ-панель» → «Модерация каталога».",
+                id: uid(), telegram, publicationReview: result, tries: 0, next: 0,
+                text: `${subject} проверки. Откройте «Мой профиль» → «Админ-панель» → «Модерация публикаций».`,
               });
           }
           db.prepare("INSERT INTO operations VALUES(?,?,?)").run(

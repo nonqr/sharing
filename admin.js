@@ -1,5 +1,5 @@
-import { clearCatalogReviewNotice, clearPublicationExpiry, isPublicPublication, reportReasons, uid } from "./public/model.js";
-import { publicationIssue } from "./public/moderation.js";
+import { clearPublicationReviewNotice, clearPublicationExpiry, isPublicPublication, reportReasons, uid } from "./public/model.js";
+import { checkPublication, publicationIssue } from "./public/moderation.js";
 
 const pageSize = 40;
 const requestModerationWindow = 24 * 60 * 60 * 1000;
@@ -38,9 +38,10 @@ export function readAdmin(state, section, page, id, verification, fail) {
       verification: verification.profile(user).status,
       canBlock: !verification.isReviewer(user) && !user.blocked,
     }));
-  if (section === "posts" || section === "catalog-review") {
+  if (["posts", "publication-review", "catalog-review"].includes(section)) {
     const posts = section === "posts" ? state.posts : state.posts
       .filter((post) => post.status === "pending-review" && !users.get(post.owner)?.blocked)
+      .filter((post) => section !== "catalog-review" || post.kind === "item")
       .reverse();
     return paginate(posts, page, ({ expiryTicket, ...post }) => ({
       ...post,
@@ -77,7 +78,7 @@ export function removePublication(state, id, fail) {
   if (!post) fail(404, "Публикация не найдена");
   if (post.moderatedAt) return;
   clearPublicationExpiry(state, post);
-  if (post.status === "pending-review") clearCatalogReviewNotice(state, id);
+  if (post.status === "pending-review") clearPublicationReviewNotice(state, id);
   post.moderatedAt = Date.now();
   post.withdrawn = true;
   if (post.status !== "busy") post.status = "closed";
@@ -113,14 +114,30 @@ export function resolvePublicationReport(state, id, remove, reviewer, fail) {
   report.resolved = { reviewer, at: Date.now(), remove };
 }
 
-export function reviewCatalogPost(state, id, approve, fail) {
-  const post = state.posts.find((post) => post.id === id);
-  const owner = state.users.find((user) => user.id === post?.owner);
-  if (!post || post.kind !== "item" || post.status !== "pending-review" || !owner || owner.blocked)
-    fail(409, "Объявление больше не ожидает проверки");
-  clearCatalogReviewNotice(state, id);
+function decidePublication(state, post, approve) {
+  clearPublicationReviewNotice(state, post.id);
   post.status = approve ? "free" : "rejected-review";
   if (approve) post.activityAt = Date.now();
+}
+
+export function reviewPublication(state, id, approve, fail) {
+  const post = state.posts.find((post) => post.id === id);
+  const owner = state.users.find((user) => user.id === post?.owner);
+  if (!post || post.status !== "pending-review" || !owner || owner.blocked)
+    fail(409, "Публикация больше не ожидает проверки");
+  if (approve) checkPublication(post);
+  decidePublication(state, post, approve);
+}
+
+export function resolveVerifiedPublications(state, ownerId) {
+  const verified = new Set(state.users.filter((user) =>
+    user.verified === true && !user.blocked && (!ownerId || user.id === ownerId),
+  ).map((user) => user.id));
+  for (const post of state.posts) {
+    if (post.status === "pending-review" && !post.withdrawn && !post.moderatedAt && verified.has(post.owner)) {
+      decidePublication(state, post, !publicationIssue(post));
+    }
+  }
 }
 
 export function moderatePublications(state, fail) {

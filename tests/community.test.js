@@ -13,7 +13,7 @@ import {
   publicationQuota,
 } from "../public/model.js";
 import { telegramAvatar, telegramUser } from "../auth.js";
-import { moderatePublications, recordRejectedRequest, reviewCatalogPost } from "../admin.js";
+import { moderatePublications, recordRejectedRequest, reviewPublication } from "../admin.js";
 function residents() {
   const s = blank();
   s.users = ["Аня", "Игорь", "Пётр"].map((name) => ({
@@ -105,17 +105,18 @@ test("Словарь проверяет текст публикации и за�
 
 test("Дубли и лимиты проверяются отдельно для автора и вида публикации", () => {
   const s = residents(), [owner, neighbor] = s.users.map((user) => user.id);
-  const first = change(s, owner, "post", { ...item, title: "Настольная лампа" }, { reviewCatalog: true });
+  s.users[0].verified = false;
+  const first = change(s, owner, "post", { ...item, title: "Настольная лампа" }, { liveModeration: true });
   assert.throws(() => change(s, owner, "post", { ...item, title: " НАСТОЛЬНАЯ\u00a0  ЛА\u200bМПА " }), {
     status: 409,
     message: /объявление с таким названием/,
   });
   assert.ok(change(s, neighbor, "post", { ...item, title: "Настольная лампа" }));
   for (const title of ["Фен", "Утюг", "Стул", "Линейка"])
-    change(s, owner, "post", { ...item, title }, { reviewCatalog: true });
+    change(s, owner, "post", { ...item, title }, { liveModeration: true });
   assert.deepEqual(publicationQuota(s.posts, owner, "item"), { limit: 5, remaining: 0 });
   assert.throws(() => change(s, owner, "post", item), { status: 409, message: /5 объявлений/ });
-  reviewCatalogPost(s, first, false, assert.fail);
+  reviewPublication(s, first, false, assert.fail);
   assert.deepEqual(publicationQuota(s.posts, owner, "item"), { limit: 5, remaining: 1 });
   assert.ok(change(s, owner, "post", { ...item, title: "Настольная лампа" }));
 

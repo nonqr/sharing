@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { resolveVerifiedPublications } from "./admin.js";
 
 const MAX_PHOTO_BYTES = 1_200_000;
 export const MAX_VERIFICATION_BODY = 1_610_000;
@@ -136,7 +137,7 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
       if (post?.status === "busy") post.status = "closed";
     }
     state.queue = state.queue.filter((job) =>
-      job.to !== id && !cancelled.has(job.chat) && !pendingPosts.has(job.catalogReview),
+      job.to !== id && !cancelled.has(job.chat) && !pendingPosts.has(job.publicationReview ?? job.catalogReview),
     );
   }
   return {
@@ -222,7 +223,10 @@ export function verificationStore(db, { adminIds, fail, mutate, encryptionKey = 
         const row = decide.get(decision, id);
         if (!row) fail(409, "Эта заявка уже рассмотрена");
         if (decision === "blocked") blockResident(state, row.user);
-        if (decision === "approved") state.users.find((candidate) => candidate.id === row.user).verified = true;
+        if (decision === "approved") {
+          state.users.find((candidate) => candidate.id === row.user).verified = true;
+          resolveVerifiedPublications(state, row.user);
+        }
       });
     },
   };

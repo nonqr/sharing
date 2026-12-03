@@ -1447,6 +1447,16 @@ progress {
   color: var(--muted);
   font-size: 0.9rem;
 }
+.publication-notice {
+  margin: 0 0 0.75rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.7rem;
+  font-size: 0.9rem;
+}
+.publication-notice p {
+  margin: 0 0 0.5rem;
+}
 dialog .profile-grid {
   grid-template-columns: 1fr;
 }

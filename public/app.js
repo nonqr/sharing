@@ -13,7 +13,7 @@ import {
   decideVerification,
   adminList,
   adminAction,
-  decideCatalogPost,
+  decidePublicationReview,
   catalogPhoto,
   submitPublicationReport,
   decidePublicationReport,
@@ -726,19 +726,8 @@ function withProfile(fn) {
 }
 function formPost() {
   const request = page === "board";
-  if (!me().verified) {
-    const details = S.verification;
-    modal(
-      "Нужна верификация",
-      details?.status === "pending"
-        ? "<p>Заявка на проверке. Публикации станут доступны после одобрения.</p>"
-        : details?.enabled
-          ? '<p>Подтвердите, что живёте в общежитии.</p><button class="primary" data-do="verify">Пройти верификацию</button>'
-          : "<p>Верификация временно недоступна.</p>",
-      "publish-access",
-    );
-    return;
-  }
+  const manualReview = !demo && !me().verified;
+  const needsWarning = !demo && me().verified && !S.publicationWarningAccepted;
   const kind = request ? "request" : "item";
   const title = request ? "Новый запрос" : "Новое объявление";
   const { remaining, limit } = publicationQuota(S.posts, S.me, kind);
@@ -756,6 +745,9 @@ function formPost() {
   modal(
     title,
     `<p class="publication-quota">Свободно ${remaining} из ${limit} мест.</p>` +
+    (manualReview
+      ? '<p class="publication-notice">Публикацию проверит модератор. Рекомендуем пройти верификацию в профиле, чтобы объявления и запросы проходили проверку автоматически.</p>'
+      : "") +
     '<form id="post-form" data-kind="' +
       kind +
       '">' +
@@ -795,8 +787,12 @@ function formPost() {
             '<input type="file" name="photos" accept="image/*" multiple>',
           ) +
           '<label class="check"><input type="checkbox" name="delivery">Готов принести к двери</label>') +
+      (needsWarning
+        ? '<div class="publication-notice"><p>Если объявление или запрос нарушит правила, информация о нарушении будет передана администрации общежития для выяснения обстоятельств.</p>' +
+          '<label class="check"><input type="checkbox" name="acceptPublicationWarning" required>Я понимаю</label></div>'
+        : "") +
       '<button class="primary wide">' +
-      (request || demo ? "Опубликовать" : "Отправить на модерацию") +
+      (manualReview ? "Отправить на модерацию" : "Опубликовать") +
       '</button></form>',
     "create",
   );
@@ -841,7 +837,7 @@ function verificationBanner() {
   if (me().verified) return "";
   const description = {
     unverified:
-      "Подтверди, что живёшь в общежитии, чтобы создавать объявления и запросы.",
+      "Подтверди, что живёшь в общежитии, чтобы объявления и запросы проходили проверку автоматически.",
     pending: "Заявка отправлена. Статус появится здесь после проверки.",
     rejected:
       "Заявка отклонена. Проверь имя, фамилию и читаемость фотографии и отправь заявку снова.",
@@ -890,7 +886,7 @@ function verificationForm() {
   );
 }
 const adminSections = {
-  "catalog-review": "Модерация каталога",
+  "publication-review": "Модерация публикаций",
   reports: "Жалобы", users: "Участники", posts: "Объявления и запросы", chats: "Чаты",
 };
 const adminBack = '<button class="textbtn" data-do="admin">К разделам</button>';
@@ -921,16 +917,16 @@ function adminRow(section, item) {
     const location = item.building ? `Корпус ${item.building} · этаж ${item.floor}` : "Без регистрации";
     return `<div class="admin-row"><div><b>${esc(item.name)}</b><small>${location} · ${item.blocked ? "Заблокирован" : statuses[item.verification]}</small></div>${item.canBlock ? `<button class="secondary danger" data-admin-block="${esc(item.id)}">Заблокировать</button>` : ""}</div>`;
   }
-  if (section === "posts" || section === "catalog-review") {
+  if (section === "posts" || section === "publication-review") {
     const kind = item.kind === "request" ? "Запрос" : "Объявление";
     const displayStatus = item.authorBlocked && !item.moderatedAt ? "Автор заблокирован" : status(item);
     const pictures = !item.moderatedAt && !item.authorBlocked && item.photos?.length
       ? '<div class="gallery">' + item.photos.map((_, index) => `<div>${productImage(item, index)}</div>`).join("") + "</div>"
       : "";
-    const actions = section === "catalog-review"
+    const actions = section === "publication-review"
       ? `<div class="publication-actions">
-          <button class="primary" data-catalog-review="approve" data-review-post="${esc(item.id)}">Одобрить</button>
-          <button class="secondary danger" data-catalog-review="reject" data-review-post="${esc(item.id)}">Отклонить</button>
+          <button class="primary" data-publication-review="approve" data-review-post="${esc(item.id)}">Одобрить</button>
+          <button class="secondary danger" data-publication-review="reject" data-review-post="${esc(item.id)}">Отклонить</button>
         </div>`
       : item.moderatedAt ? "" : `<button class="secondary danger" data-admin-remove="${esc(item.id)}">Удалить публикацию</button>`;
     return `<details class="admin-row"><summary><b>${esc(item.title)}</b><small>${kind} · ${esc(item.author)} · ${displayStatus}</small></summary><div class="admin-post"><small>${esc(new Date(item.created).toLocaleString("ru-RU"))} · ${esc(item.category)} · ${esc(price(item))}</small>${item.description ? `<p class="wrap">${esc(item.description)}</p>` : ""}${pictures}${actions}</div></details>`;
@@ -1498,13 +1494,13 @@ document.addEventListener("click", (e) => {
     );
     return;
   }
-  if (d.catalogReview) {
-    const approve = d.catalogReview === "approve";
+  if (d.publicationReview) {
+    const approve = d.publicationReview === "approve";
     const index = Number(dialog.dataset.adminIndex || 1);
     void saveAdmin(
-      () => decideCatalogPost(d.reviewPost, d.catalogReview),
-      () => showAdminList("catalog-review", index),
-      approve ? "Опубликовать объявление в каталоге?" : "Отклонить объявление?",
+      () => decidePublicationReview(d.reviewPost, d.publicationReview),
+      () => showAdminList("publication-review", index),
+      approve ? "Одобрить публикацию?" : "Отклонить публикацию?",
       approve ? "Опубликовать" : "Отклонить",
     );
     return;
@@ -1748,6 +1744,7 @@ document.addEventListener("submit", (e) => {
           throw Error("Можно прикрепить до трёх фотографий");
         const id = await commit("post", {
           ...draft,
+          acceptPublicationWarning: b.acceptPublicationWarning === "on",
           photos: await Promise.all(files.map(photo)),
           delivery: b.delivery === "on",
           temporary: b.temporary === "on",
@@ -1762,7 +1759,12 @@ document.addEventListener("submit", (e) => {
         sort = "new";
         render();
         detail(id);
-        toast(post(id)?.status === "pending-review" ? "Объявление отправлено на модерацию" : "Публикация размещена");
+        const queuedMessage = draft.kind === "request"
+          ? "Запрос отправлен на модерацию"
+          : "Объявление отправлено на модерацию";
+        toast(post(id)?.status === "pending-review"
+          ? queuedMessage
+          : "Публикация размещена");
       }
       if (f.id === "message-form") {
         await commit("message", { chat: openChat, text: b.text });

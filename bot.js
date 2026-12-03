@@ -118,7 +118,7 @@ export function startBot({ token, url, db, read, mutate, adminIds }) {
             n.telegram ? u.telegram === n.telegram : u.id === n.to,
           );
         const recipient = n.telegram || user?.telegram;
-        const adminNotice = n.catalogReview || n.moderationAlert;
+        const adminNotice = n.publicationReview || n.catalogReview || n.moderationAlert;
         const chatNotice = n.unreadChat && state.chats.find((c) => c.id === n.chat);
         if (
           !state.queue.some((job) => job.id === n.id) ||

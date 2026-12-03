@@ -217,8 +217,8 @@ export const adminList = (section, page, chat = "") =>
 export const adminAction = (action, id) => adminRequest("admin/" + action, { id });
 export const submitPublicationReport = (post, reason) => request("publication-report", { post, reason });
 export const decidePublicationReport = (id, decision) => adminRequest("admin/report", { id, decision });
-export const decideCatalogPost = (id, decision) =>
-  adminRequest("admin/catalog-review", { id, decision });
+export const decidePublicationReview = (id, decision) =>
+  adminRequest("admin/publication-review", { id, decision });
 export const decideVerification = (ticket, decision) =>
   adminRequest("verification/review", { ticket, decision });
 export async function verificationImage(ticket) {

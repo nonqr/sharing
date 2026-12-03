@@ -172,11 +172,68 @@ test(
       photos: [],
     };
     const need = { title: "Нужна настольная лампа", kind: "request" };
-    assert.equal((await action(applicant, "post", listing)).status, 403);
-    assert.equal((await action(applicant, "post", need)).status, 403);
-    assert.equal((await action(admin, "post", listing)).status, 403);
     assert.equal((await request("admin/users", null)).status, 401);
     assert.equal((await request("admin/users", applicant)).status, 403);
+
+    await action(admin, "notifications", { enabled: false });
+    const uploaded = await request("photo", applicant, image);
+    assert.equal(uploaded.status, 200);
+    const photoUrl = uploaded.result.url;
+    const published = await action(applicant, "post", { ...listing, photos: [photoUrl] });
+    assert.equal(published.status, 200);
+    const post = published.result.value;
+    const duplicate = await action(applicant, "post", { ...listing, title: listing.title.toUpperCase() });
+    assert.equal(duplicate.status, 409);
+    assert.match(duplicate.result.error, /объявление с таким названием/);
+    assert.equal(published.result.state.posts.find((entry) => entry.id === post).status, "pending-review");
+    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === post), false);
+    assert.notEqual((await action(other, "chat", { post })).status, 200);
+    const manualRequest = await action(applicant, "post", { ...need, title: "Нужен фен", acceptPublicationWarning: true });
+    const manualId = manualRequest.result.value;
+    assert.equal(manualRequest.status, 200);
+    assert.equal(manualRequest.result.state.posts.find((entry) => entry.id === manualId).status, "pending-review");
+    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === manualId), false);
+    assert.notEqual((await action(other, "chat", { post: manualId })).status, 200);
+    assert.equal((await action(other, "post", { ...need, title: "6/л/9" })).status, 422);
+    assert.equal((await request("admin/publication-review", other)).status, 403);
+    assert.equal((await request("admin/publication-review", other, { id: post, decision: "approve" })).status, 403);
+    assert.deepEqual((await request("admin/publication-review", admin)).result.items.map((entry) => entry.id), [post, manualId]);
+    const photoRoute = "catalog-photo/" + photoUrl.slice(7);
+    assert.equal((await request(photoRoute, other)).status, 404);
+    assert.deepEqual((await request(photoRoute, admin)).result, image);
+    assert.deepEqual((await request(photoRoute, applicant)).result, image);
+    assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 404);
+
+    let sent = "";
+    for (let attempt = 0; attempt < 60 && !sent.includes("Новый запрос ждёт"); attempt++) {
+      await delay(35);
+      sent = await readFile(notices, "utf8").catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+        return "";
+      });
+    }
+    const delivered = sent.trim().split("\n").map((line) => JSON.parse(line));
+    const shared = delivered.find((notice) => notice.chat_id === 102 && notice.text.startsWith("Откройте публикацию"));
+    assert.equal(shared.reply_markup.inline_keyboard[0][0].web_app.url, "https://example.test/kerch/?post=" + linkedPost);
+    const reviewNotices = delivered.filter((notice) => notice.text.includes("Модерация публикаций"));
+    assert.deepEqual(reviewNotices.map((notice) => notice.text.split(" проверки.")[0]), [
+      "Новое объявление ждёт", "Новый запрос ждёт",
+    ]);
+    assert.ok(reviewNotices.every((notice) => notice.chat_id === 100));
+    assert.equal((await request("admin/publication-review", admin, { id: post, decision: "approve" })).status, 200);
+    assert.equal((await request("admin/publication-review", admin, { id: post, decision: "reject" })).status, 409);
+    assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 200);
+    assert.equal((await request("admin/publication-review", admin, { id: manualId, decision: "approve" })).status, 200);
+    const responseToRequest = await action(other, "chat", { post: manualId });
+    assert.equal(responseToRequest.status, 200);
+    assert.equal((await action(other, "delete-chat", { chat: responseToRequest.result.value })).status, 200);
+    assert.equal((await action(applicant, "close-request", { post: manualId })).status, 200);
+    const rejected = (await action(applicant, "post", { ...listing, title: "Другая вещь" })).result.value;
+    assert.equal((await request("admin/publication-review", admin, { id: rejected, decision: "reject" })).status, 200);
+    assert.equal((await request("state", applicant)).result.posts.find((entry) => entry.id === rejected).status, "rejected-review");
+    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === rejected), false);
+    const awaitingVerification = (await action(applicant, "post", { ...need, title: "Нужен блокнот" })).result.value;
+    assert.equal((await request("admin/publication-review", admin)).result.total, 1);
     assert.equal(
       (
         await request("verification/submit", applicant, {
@@ -260,44 +317,18 @@ test(
     const state = (await request("state", other)).result;
     assert.equal(state.users.find((u) => u.id === applicant.me).verified, true);
     assert.doesNotMatch(JSON.stringify(state), /Виктория|Иванова|205А/);
-    await action(admin, "notifications", { enabled: false });
-    const uploaded = await request("photo", applicant, image);
-    assert.equal(uploaded.status, 200);
-    const photoUrl = uploaded.result.url;
-    const published = await action(applicant, "post", { ...listing, photos: [photoUrl] });
-    assert.equal(published.status, 200);
-    const post = published.result.value;
-    const duplicate = await action(applicant, "post", { ...listing, title: listing.title.toUpperCase() });
-    assert.equal(duplicate.status, 409);
-    assert.match(duplicate.result.error, /объявление с таким названием/);
-    assert.equal(published.result.state.posts.find((entry) => entry.id === post).status, "pending-review");
-    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === post), false);
-    assert.notEqual((await action(other, "chat", { post })).status, 200);
-    assert.equal((await request("admin/catalog-review", other)).status, 403);
-    assert.equal((await request("admin/catalog-review", other, { id: post, decision: "approve" })).status, 403);
-    assert.equal((await request("admin/catalog-review", admin)).result.items[0].id, post);
-    const photoRoute = "catalog-photo/" + photoUrl.slice(7);
-    assert.equal((await request(photoRoute, other)).status, 404);
-    assert.deepEqual((await request(photoRoute, admin)).result, image);
-    assert.deepEqual((await request(photoRoute, applicant)).result, image);
-    assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 404);
-    let sent = "";
-    for (let attempt = 0; attempt < 60 && !sent.includes("Модерация каталога"); attempt++) {
-      await delay(35);
-      sent = await readFile(notices, "utf8").catch((error) => {
-        if (error.code !== "ENOENT") throw error;
-        return "";
-      });
-    }
-    const delivered = sent.trim().split("\n").map((line) => JSON.parse(line));
-    const shared = delivered.find((notice) => notice.chat_id === 102 && notice.text.startsWith("Откройте публикацию"));
-    assert.equal(shared.reply_markup.inline_keyboard[0][0].web_app.url, "https://example.test/kerch/?post=" + linkedPost);
-    const notification = delivered.find((notice) => notice.text.includes("Модерация каталога"));
-    assert.equal(notification.chat_id, 100);
-    assert.match(notification.text, /Модерация каталога/);
-    assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "approve" })).status, 200);
-    assert.equal((await request("admin/catalog-review", admin, { id: post, decision: "reject" })).status, 409);
-    assert.equal((await fetch(origin + "/kerch" + photoUrl)).status, 200);
+    assert.equal(state.posts.find((entry) => entry.id === awaitingVerification).status, "free");
+    assert.equal(state.publicationWarningAccepted, false);
+    const directListing = { ...listing, title: "Настольный органайзер" };
+    const missingAcknowledgement = await action(applicant, "post", directListing);
+    assert.equal(missingAcknowledgement.status, 400);
+    assert.match(missingAcknowledgement.result.error, /Подтвердите предупреждение/);
+    const direct = await action(applicant, "post", { ...directListing, acceptPublicationWarning: true });
+    assert.equal(direct.status, 200);
+    assert.equal(direct.result.state.posts[0].status, "free");
+    assert.equal(direct.result.state.publicationWarningAccepted, true);
+    assert.equal((await request("state", other)).result.publicationWarningAccepted, false);
+    assert.equal((await request("admin/publication-review", admin)).result.total, 0);
     assert.equal((await request("publication-report", other, { post, reason: "fraud" })).status, 200);
     assert.equal((await request("publication-report", other, { post, reason: "fraud" })).status, 200);
     assert.equal((await request("publication-report", applicant, { post, reason: "spam" })).status, 404);
@@ -316,11 +347,6 @@ test(
     const decision = { id: reportList.items[0].id, decision: "dismiss" };
     assert.equal((await request("admin/report", admin, decision)).status, 200);
     assert.equal((await request("admin/reports", admin)).result.total, 0);
-    const rejected = (await action(applicant, "post", { ...listing, title: "Другая вещь" })).result.value;
-    assert.equal((await request("admin/catalog-review", admin, { id: rejected, decision: "reject" })).status, 200);
-    assert.equal((await request("state", applicant)).result.posts.find((entry) => entry.id === rejected).status, "rejected-review");
-    assert.equal((await request("state", other)).result.posts.some((entry) => entry.id === rejected), false);
-    assert.equal((await request("admin/catalog-review", admin)).result.total, 0);
     assert.equal((await action(applicant, "post", { ...need, title: "6/л/9" })).status, 422);
     const prohibitedRequest = { ...need, title: "Есть bляяя", telegramUsername: "spoofed_name" };
     const blockedOperation = crypto.randomUUID();
@@ -351,7 +377,7 @@ test(
     assert.equal(requestPost.result.state.posts[0].status, "free");
     const orders = await request("admin/posts", admin);
     assert.equal(orders.cache, "no-store");
-    assert.deepEqual(orders.result.items.map((item) => item.kind), ["request", "item", "item"]);
+    assert.deepEqual(orders.result.items.map((item) => item.kind), ["request", "item", "request", "item", "request", "item"]);
     const opened = await action(other, "chat", { post });
     assert.equal(opened.status, 200);
     const chat = opened.result.value;

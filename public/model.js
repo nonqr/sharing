@@ -303,8 +303,8 @@ export function clearPublicationExpiry(state, publication) {
   delete publication.expiryTicket;
 }
 
-export function clearCatalogReviewNotice(state, postId) {
-  state.queue = state.queue.filter((job) => job.catalogReview !== postId);
+export function clearPublicationReviewNotice(state, postId) {
+  state.queue = state.queue.filter((job) => (job.publicationReview ?? job.catalogReview) !== postId);
 }
 
 function activateDeal(state, chat, publication, other) {
@@ -357,6 +357,7 @@ export function present(s, id) {
   return {
     me: id,
     notificationsEnabled: viewer.notificationsEnabled !== false,
+    publicationWarningAccepted: viewer.publicationWarningAccepted === true,
     tutorialPending: viewer.tutorialPending === true,
     users: s.users.map(
       ({ id, name, building, floor, avatar, badges, verified }) => ({
@@ -412,7 +413,7 @@ export function change(s, id, action, b, options = {}) {
     if (!b.enabled) {
       s.queue = s.queue.filter(
         (job) =>
-          job.catalogReview || job.moderationAlert ||
+          job.publicationReview || job.catalogReview || job.moderationAlert ||
           (job.to !== id && (!me.telegram || job.telegram !== me.telegram)),
       );
     }
@@ -463,7 +464,7 @@ export function change(s, id, action, b, options = {}) {
       publication.status = "free";
       publication.activityAt = Date.now();
     } else {
-      if (publication.status === "pending-review") clearCatalogReviewNotice(s, publication.id);
+      if (publication.status === "pending-review") clearPublicationReviewNotice(s, publication.id);
       publication.withdrawn = true;
       if (publication.status !== "busy") publication.status = "closed";
     }
@@ -482,9 +483,9 @@ export function change(s, id, action, b, options = {}) {
     return;
   }
   if (action === "post") {
-    if (me.verified !== true)
-      throw Object.assign(Error("Для публикации пройдите верификацию в профиле"), { status: 403 });
     valid(["item", "request"].includes(b.kind), "Укажите тип публикации");
+    const manualReview = options.liveModeration && me.verified !== true;
+    const needsWarning = options.liveModeration && me.verified === true && me.publicationWarningAccepted !== true;
     const request = b.kind === "request";
     const category = request ? "Прочее" : categoryName(b.category);
     valid(categories.includes(category), "Выберите категорию");
@@ -525,7 +526,11 @@ export function change(s, id, action, b, options = {}) {
     }
     checkPublication(post);
     checkPublicationAvailability(s.posts, id, post);
-    if (!request && options.reviewCatalog) post.status = "pending-review";
+    if (manualReview) post.status = "pending-review";
+    if (needsWarning) {
+      valid(b.acceptPublicationWarning === true, "Подтвердите предупреждение в форме публикации");
+      me.publicationWarningAccepted = true;
+    }
     s.posts.unshift(post);
     return post.id;
   }
